@@ -46,13 +46,15 @@ def test_linear_energy_fit_uses_fluctuating_power():
 
 
 class Experiment:
-    def __init__(self, monitor, client):
+    def __init__(self, monitor, client, fixed_k_j_per_k=None):
         self.monitor = monitor
         self.client = client
         self.index = 0
         self.send(0, 25)
-        response = client.post('/api/sessions', json=dict(
-            name='KCl', dissolution=dict(solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55)))
+        dissolution = dict(solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55)
+        if fixed_k_j_per_k is not None:
+            dissolution['fixed_k_j_per_k'] = fixed_k_j_per_k
+        response = client.post('/api/sessions', json=dict(name='KCl', dissolution=dissolution))
         assert response.status_code == 200, response.text
         self.id = response.json()['id']
 
@@ -67,8 +69,8 @@ class Experiment:
             temperature_sample_ticks_ms=t, temperature_sensor_id=sensor)))
         self.index += 1
 
-    def action(self, action):
-        response = self.client.post(f'/api/sessions/{self.id}/dissolution', json={'action': action})
+    def action(self, action, **extra):
+        response = self.client.post(f'/api/sessions/{self.id}/dissolution', json={'action': action, **extra})
         assert response.status_code == 200, response.text
 
     def live(self):
@@ -85,11 +87,17 @@ class Experiment:
         for value in tail:
             self.send(0, value)
 
-    def calibrate(self, seconds=65):
+    def calibrate(self, seconds=65, tail=None):
         self.action('arm_calibration')
         for i in range(seconds):
             self.send(4.8, 25.3125 + 4.8 * i / 250)
-        self.send(0, 25.3125 + 4.8 * seconds / 250)
+        peak = 25.3125 + 4.8 * seconds / 250
+        self.send(0, peak)
+        if tail is None:
+            # 10s afterheat settling: 6s plateau then 4s decline to trigger observed_decline
+            tail = [peak] * 6 + [peak - 0.01 * k for k in range(1, 5)]
+        for value in tail:
+            self.send(0, value)
 
 
 @pytest.fixture
@@ -142,3 +150,74 @@ def test_peak_is_invalid_if_the_probe_changes(apparatus):
     run.send(0, 25.125, sensor='probe-b')
     assert run.live()['phase'] == 'failed'
     assert run.live()['result'] is None
+
+
+def test_calibrating_afterheat_manual_plateau_confirm(apparatus):
+    run = apparatus
+    run.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+    assert run.live()['phase'] == 'peak_ready'
+    peak = 25.3125 + 4.8 * 65 / 250
+    run.calibrate(seconds=65, tail=[peak] * 12)
+    live = run.live()
+    assert live['phase'] == 'calibrating_afterheat'
+    assert live['cal_plateau_ready'] is True
+    run.action('confirm_cal_peak')
+    live = run.live()
+    assert live['phase'] == 'complete'
+    assert live['result']['k_j_per_k'] == pytest.approx(250)
+
+
+def test_multi_batch_addition_and_cumulative_enthalpy(apparatus):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    for i in range(20):
+        run.send(4.8, 24.5 + 0.5 * i / 19)
+    # Batch 1 returns to baseline: trigger next_batch without turning off power
+    run.action('next_batch', mass_g=1.5)
+    assert run.live()['phase'] == 'heating'
+    assert len(run.live()['batches']) == 2
+    for i in range(15):
+        run.send(4.8, 24.7 + 0.3 * i / 14)
+    run.send(0, 25)
+    for value in [25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25]:
+        run.send(0, value)
+    assert run.live()['phase'] == 'peak_ready'
+    run.calibrate()
+    live = run.live()
+    assert live['phase'] == 'complete'
+    batches = live['result']['batches']
+    assert len(batches) == 2
+    assert batches[0]['mass_g'] == pytest.approx(2.5)
+    assert batches[1]['mass_g'] == pytest.approx(1.5)
+    assert batches[1]['cum_mass_g'] == pytest.approx(4.0)
+    assert batches[0]['afterheat_j'] == pytest.approx(46.875)
+    assert batches[1]['afterheat_j'] == pytest.approx(46.875)
+    assert batches[1]['cum_molar_kj_mol'] is not None
+
+
+def test_fixed_k_reuse_and_fresh_calibration_opt_in(tmp_path):
+    monitor = Monitor(mode='manual', db_path=tmp_path / 'test.db')
+    with TestClient(create_app(monitor)) as client:
+        # 1. Run calibrated experiment and finish() to persist environment_k_j_per_k
+        exp1 = Experiment(monitor, client)
+        exp1.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+        exp1.calibrate()
+        assert client.post('/api/sessions/stop', json={}).status_code == 200
+        status = client.get('/api/status').json()
+        assert status['settings']['environment_k_j_per_k'] == pytest.approx(250.0)
+
+        # 2. New run with fixed_k_j_per_k completes immediately at peak_ready
+        exp2 = Experiment(monitor, client, fixed_k_j_per_k=250.0)
+        exp2.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+        live2 = exp2.live()
+        assert live2['phase'] == 'complete'
+        assert live2['result']['k_method'] == 'fixed_environment_k'
+        assert live2['result']['k_j_per_k'] == pytest.approx(250.0)
+        assert client.post('/api/sessions/stop', json={}).status_code == 200
+
+        # 3. New run without fixed_k_j_per_k still requires fresh calibration (not silently overridden)
+        exp3 = Experiment(monitor, client, fixed_k_j_per_k=None)
+        exp3.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+        assert exp3.live()['phase'] == 'peak_ready'

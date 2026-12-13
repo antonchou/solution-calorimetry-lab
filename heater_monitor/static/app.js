@@ -1,8 +1,14 @@
 (() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
-  const state = {status: null, live: [], sessions: [], detail: null, selected: null, metric: "voltage", scope: "live", busy: false, detailRequest: 0, pollCount: 0, settingsLoaded: false, temperatureSeries: "temperature_estimate_c"};
+  const state = {
+    status: null, live: [], sessions: [], detail: null, selected: null,
+    metric: "temp_power", scope: "live", busy: false, detailRequest: 0,
+    pollCount: 0, settingsLoaded: false, temperatureSeries: "temperature_estimate_c",
+    lastRenderedKey: "", hoverX: null, lastNotifiedPhase: ""
+  };
   const specs = {
+    temp_power: {key: "temperature_estimate_c", label: "温度 & 功率", unit: "°C / W", decimals: 3, color: "#b45f7a"},
     voltage: {key: "heater_voltage_v", label: "加热棒电压", unit: "V", decimals: 3, color: "#376b92"},
     current: {key: "current_a", label: "加热棒电流", unit: "A", decimals: 4, color: "#2c8b83"},
     power: {key: "power_w", label: "加热棒功率", unit: "W", decimals: 3, color: "#dc7c3d"},
@@ -16,11 +22,23 @@
     if (!value || !Number.isFinite(date.getTime())) return "—";
     return date.toLocaleString("zh-CN", timeOnly ? {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false} : {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false});
   };
-  const text = (id, value) => { $(id).textContent = value; };
+  const text = (id, value) => { const el = $(id); if (el) el.textContent = value; };
   const stale = () => {
     const received = Date.parse(state.status?.latest?.received_at || "");
     return !Number.isFinite(received) || Date.now() - received > 3000;
   };
+  function beep() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine"; osc.frequency.value = 660;
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.25);
+    } catch (_) {}
+  }
   function showError(message) { text("error-banner", message || ""); $("error-banner").hidden = !message; }
   async function api(path, options = {}) {
     const controller = new AbortController();
@@ -33,38 +51,55 @@
     } finally { clearTimeout(timeout); }
   }
   const dissolutionWarnings = {
-    cutoff_away_from_baseline: "断电时的温度偏离基准，本次溶解热不出值。",
-    dissolution_drop_unresolved: "没有记录到清楚的溶解降温，本次溶解热不出值。",
+    cutoff_away_from_baseline: "断电时的温度偏离基准，请注意核对。",
+    dissolution_drop_unresolved: "没有记录到清楚的溶解降温。",
     afterheat_unresolved: "未测到高于基准的余温，余热和修正值待测。",
     afterheat_near_resolution: "余温不到两个测温步长，结果仅供参考。",
     nonpositive_corrected_heat: "余热修正大于或等于补偿电能，请核对实验数据。"
   };
   const dissolutionSteps = {
-    baseline: "保持加热关闭，等温度稳定。",
-    await_heating: "已记录基准温度。按实验流程加样和开始补偿加热。",
-    heating: "补偿加热中。温度先降后升，回到基准温度时请关掉加热棒。",
-    afterheat: "已检测到断电。继续观察余温，保持搅拌。",
-    peak_ready: "已记录余温峰值。确认溶质已完全溶解，再准备标定。",
-    await_calibration: "开始给同一杯溶液稳定加热，平台会自动记录。",
-    calibrating: "正在估算本次 K 值，保持加热稳定。",
-    complete: "计算已完成，可以保存本次记录。",
-    failed: "本次数据不完整，可以结束并保存记录。"
+    baseline: "步骤 1：保持加热关闭，等待溶液温度稳定后锁定基准温度。",
+    await_heating: "步骤 2：基准已锁定！请投入第 1 份样品并开启加热电源进行电补偿。",
+    heating: "步骤 2：补偿加热中。等温度回升至基准虚线时，可断电测余温（或点击下方按钮连续投入下一份）。",
+    afterheat: "步骤 3：已检测到断电！保持搅拌，等待加热丝余热完全释放至最高温度不再升高。",
+    peak_ready: "步骤 4：余温峰值已锁定！确认溶质完全溶解后，点击准备环境 K 值标定。",
+    await_calibration: "步骤 4：请开启额定功率加热，对固定容积溶液加热一段明确时间后断电。",
+    calibrating: "步骤 4：正在对溶液稳定加热（累计电功 Q_cal），达到目标温升后请关掉加热电源。",
+    calibrating_afterheat: "步骤 4：标定已断电！等待余热全部释放至温度不再升高，系统将自动结算环境 K 值。",
+    complete: "步骤 5：全部计算已完成！已按环境 K 值消除余热误差，可保存记录。",
+    failed: "本次实验数据中断或异常，可以结束并保存记录。"
   };
+  function updateStepper(phase) {
+    const order = ["baseline", "heating", "afterheat", "calibrating", "complete"];
+    const mapPhase = {
+      baseline: 0, await_heating: 1, heating: 1,
+      afterheat: 2, peak_ready: 2,
+      await_calibration: 3, calibrating: 3, calibrating_afterheat: 3,
+      complete: 4, failed: 4
+    };
+    const idx = mapPhase[phase] ?? 0;
+    document.querySelectorAll("#dissolution-stepper li").forEach((li, i) => {
+      li.classList.toggle("done", i < idx);
+      li.classList.toggle("active", i === idx);
+    });
+  }
   function renderDissolutionValues(id, run, latestTemperature = null) {
     const result = run.result || {};
     const fit = run.fit || {};
+    const kVal = result.k_j_per_k ?? run.fixed_k_j_per_k ?? fit.k_j_per_k;
     const values = [
-      ["基准温度", run.baseline_c, 3, "℃"],
-      ["最低温度", run.minimum_c, 3, "℃"],
-      ["断电后最高温度", run.peak_c, 3, "℃"],
-      ["余温 ΔT", run.overshoot_c, 3, "℃"],
-      ["补偿加热电能", run.compensation_j, 2, "J"],
-      [fit.ready ? "本次 K 值" : "K 估计值", result.k_j_per_k ?? fit.k_j_per_k, 1, "J/K"],
-      ["余热估计", result.afterheat_j, 2, "J"],
-      ["修正后溶解热", result.dissolution_j, 2, "J"],
-      ["摩尔溶解焓", result.molar_kj_mol, 3, "kJ/mol"]
+      ["基准温度 T_base", run.baseline_c, 3, "℃"],
+      ["最低温度 T_min", run.minimum_c, 3, "℃"],
+      ["断电最高余温 T_peak", run.peak_c, 3, "℃"],
+      ["余温温升 ΔT_max", run.overshoot_c, 3, "℃"],
+      ["当前批补偿电功", run.compensation_j, 2, "J"],
+      [result.k_j_per_k ? "环境常量 K" : "K 估计值", kVal, 1, "J/K"],
+      ["余热扣除 Q_w", result.afterheat_j, 2, "J"],
+      ["当量时间 t_w", result.equivalent_time_tw_s, 1, "s"],
+      ["净溶解热 Q_true", result.dissolution_j, 2, "J"],
+      ["摩尔溶解焓 ΔH", result.molar_kj_mol, 3, "kJ/mol"]
     ];
-    if (latestTemperature !== null) values.unshift(["当前原始温度", latestTemperature, 3, "℃"]);
+    if (latestTemperature !== null) values.unshift(["当前溶液温度", latestTemperature, 3, "℃"]);
     $(id).replaceChildren(...values.map(([label, value, digits, unit]) => {
       const card = document.createElement("div");
       const term = document.createElement("dt");
@@ -83,35 +118,51 @@
     $("dissolution-run").hidden = !run;
     if (!run) return;
     const phase = run.phase;
-    const fit = run.fit;
-    const instruction = phase === "calibrating" && fit?.ready
-      ? "标定数据已足够。关掉加热棒，平台将计算修正后的溶解热。"
-      : dissolutionSteps[phase];
-    text("dissolution-step", instruction);
-    renderDissolutionValues("dissolution-live-values", run, connected && status.latest?.temperature_valid ? status.latest.temperature_raw_c : null);
-    text("dissolution-fit", fit ? `拟合 ${fit.points} 个温度点 · 升温 ${number(fit.span_c, 3)} / ${number(fit.min_span_c, 3)} ℃ · 拟合时长 ${number(fit.duration_s, 1)} 秒 · R² ${number(fit.r2, 3)}` : "");
+    updateStepper(phase);
+    text("dissolution-step", dissolutionSteps[phase] || "");
+    const curTemp = connected && status.latest?.temperature_valid
+      ? (status.latest.temperature_calibrated_c ?? status.latest.temperature_raw_c) : null;
+    renderDissolutionValues("dissolution-live-values", run, curTemp);
+    $("next-batch-box").hidden = phase !== "heating";
+    if (phase === "heating") text("cur-batch-num", String((run.batches || []).length));
+    const calInfo = run.cal_total_j
+      ? `标定累计电能 ${number(run.cal_total_j, 2)} J · 平衡总温升 ${number(run.cal_total_dt_c, 3)} ℃`
+      : (run.fit ? `动态拟合 ${run.fit.points} 点 · 升温 ${number(run.fit.span_c, 3)} ℃ · R² ${number(run.fit.r2, 3)}` : "");
+    text("dissolution-fit", calInfo);
     text("dissolution-quality", run.error || dissolutionQuality(run));
     const next = $("dissolution-next");
-    const action = {baseline: ["arm_heating", "记录基准，准备加样及加热", run.baseline_ready],
-      afterheat: ["confirm_peak", "确认稳定峰值", run.plateau_ready],
-      peak_ready: ["arm_calibration", "溶质已完全溶解，准备标定", run.measured_power_w === 0]}[phase];
+    const actionMap = {
+      baseline: ["arm_heating", "锁定基准温度，准备加样", run.baseline_ready],
+      afterheat: ["confirm_peak", "确认余温已达最高点", run.plateau_ready],
+      peak_ready: ["arm_calibration", run.fixed_k_j_per_k ? "直接按固定环境 K 值计算结果" : "溶质已全溶，准备环境 K 标定", run.measured_power_w === 0],
+      calibrating_afterheat: ["confirm_cal_peak", "确认标定余热结束并结算 K", run.cal_plateau_ready]
+    };
+    const action = actionMap[phase];
     next.hidden = !action;
+    next.classList.remove("pulse");
     if (action) {
       next.dataset.action = action[0];
       next.textContent = action[1];
       next.disabled = !action[2] || !connected || state.busy;
+      if (action[2]) {
+        next.classList.add("pulse");
+        if (state.lastNotifiedPhase !== `${phase}_ready`) {
+          state.lastNotifiedPhase = `${phase}_ready`;
+          beep();
+        }
+      }
     }
     const demoButton = $("dissolution-demo");
     demoButton.hidden = !demo || !["await_heating", "heating", "await_calibration", "calibrating"].includes(phase);
-    demoButton.textContent = run.measured_power_w > 0 ? "模拟关掉加热" : "模拟开始加热";
+    demoButton.textContent = run.measured_power_w > 0 ? "模拟关掉加热电源" : "模拟开启加热电源";
     demoButton.disabled = state.busy || !connected;
     $("dissolution-save").disabled = state.busy;
   }
   function dissolutionQuality(run) {
     const result = run.result;
     if (!result) return "";
-    const notes = result.quality_flags.map(flag => dissolutionWarnings[flag]);
-    notes.push(`一个测温步长对应约 ${number(result.energy_per_temperature_step_j, 1)} J。`);
+    const notes = (result.quality_flags || []).map(flag => dissolutionWarnings[flag]).filter(Boolean);
+    notes.push(`当前容积 ${run.solvent_volume_ml || 200} mL 下，每 1 格测温步长对应 ${number(result.energy_per_temperature_step_j, 1)} J。`);
     return notes.join(" ");
   }
   function renderStatus() {
@@ -143,12 +194,19 @@
     if (!state.settingsLoaded && status.settings) {
       $("wire-resistance").value = status.settings.wire_resistance_ohms;
       $("reference-name").value = status.settings.reference_name || "";
+      $("environment-k").value = status.settings.environment_k_j_per_k || "";
+      $("environment-volume").value = status.settings.environment_volume_ml || 200;
+      $("dissolution-volume").value = status.settings.environment_volume_ml || 200;
+      if (status.settings.environment_k_j_per_k) {
+        $("dissolution-k-mode").value = "fixed";
+      }
       $("temperature-points").value = (status.settings.temperature_points || []).map(p => `${p.probe_c}, ${p.reference_c}`).join("\n");
       state.settingsLoaded = true;
     }
     const calibration = status.temperature_calibration;
-    text("calibration-status", calibration ? `已保存 ${calibration.point_count} 点校准 · 拟合残差 RMS ${number(calibration.fit_rmse_c, 4)} °C · 独立测温误差待验证` : "当前使用探头原始温标，可填写与参考仪器对照的数据修正偏差。");
-    text("calibration-window", temperatureFresh ? `最近 ${frame.temperature_window_count || 0} 次独立读数 · 原始均值 ${number(frame.temperature_window_mean_c, 5)} °C · 最大值与最小值之差 ${number(frame.temperature_window_range_c, 4)} °C` : "等待新鲜温度数据后显示校准用均值");
+    const envK = status.settings?.environment_k_j_per_k;
+    text("calibration-status", `${calibration ? `温度已 ${calibration.point_count} 点校准 (RMS ${number(calibration.fit_rmse_c, 4)} °C)` : "温度使用探头原始温标"} · ${envK ? `已记录环境热容 K = ${number(envK, 1)} J/K (${status.settings.environment_volume_ml || 200} mL)` : "环境 K 值待实验标定"}`);
+    text("calibration-window", temperatureFresh ? `最近 ${frame.temperature_window_count || 0} 次独立读数 · 原始均值 ${number(frame.temperature_window_mean_c, 5)} °C · 极差 ${number(frame.temperature_window_range_c, 4)} °C` : "等待新鲜温度数据后显示校准用均值");
     $("save-measurement").disabled = Boolean(active) || state.busy;
     text("value-device-energy", number(frame?.energy_j, 2));
     text("value-energy", number(active?.energy_j, 2));
@@ -166,7 +224,6 @@
     if (!connected) notes.push(frame ? "最后读数仅供查看，设备数据未实时更新。" : "等待有效数据源连接后即可开始记录。");
     if (status.message && (!connected || status.connection === "waiting")) notes.push(status.message);
     if (frame && frame.valid !== true) notes.push(`最近一帧无效：${(frame.quality_flags || []).join("、") || "请检查设备输出"}。该区间不作为有效电能积分。`);
-    if (frame && frame.temperature_valid === false) notes.push("温度探头无效：temperature_c 为 null，请检查 DS18B20 接线；电功仍会正常记录。");
     $("notice").hidden = notes.length === 0;
     text("notice", notes.join(" "));
     text("quality-status", frame ? frame.valid === true ? "最近一帧有效" : "最近一帧无效" : "等待采样");
@@ -203,8 +260,29 @@
     if (detail?.dissolution) {
       const run = detail.dissolution;
       const sample = run.sample;
-      text("saved-dissolution-sample", `${sample.solute} · 加样 ${number(sample.mass_g, 3)} g · 摩尔质量 ${number(sample.molar_mass_g_mol, 3)} g/mol`);
+      text("saved-dissolution-sample", `${sample.solute} · 溶剂 ${run.solvent_volume_ml || 200} mL · 共 ${(run.batches || []).length} 批加样 · 摩尔质量 ${number(sample.molar_mass_g_mol, 3)} g/mol`);
       renderDissolutionValues("saved-dissolution-values", run);
+      const batches = run.result?.batches || [];
+      $("batch-table-wrap").hidden = batches.length === 0;
+      if (batches.length) {
+        const tbody = $("batch-table-body");
+        tbody.replaceChildren();
+        batches.forEach(b => {
+          const tr = document.createElement("tr");
+          [
+            `第 ${b.batch_index} 批`,
+            b.solute,
+            number(b.mass_g, 3),
+            number(b.cum_mass_g, 3),
+            number(b.compensation_j, 2),
+            number(b.afterheat_j, 2),
+            number(b.dissolution_j, 2),
+            number(b.molar_kj_mol, 3),
+            number(b.cum_molar_kj_mol, 3)
+          ].forEach(val => { const td = document.createElement("td"); td.textContent = val; tr.append(td); });
+          tbody.append(tr);
+        });
+      }
       text("saved-dissolution-quality", run.result ? dissolutionQuality(run) : run.error || "本次记录在计算完成前结束。");
     }
     if (!detail) return;
@@ -233,7 +311,8 @@
       if (request !== state.detailRequest) return;
       state.detail = detail;
       if (switchChart) state.scope = "history";
-      renderAnalysis(); renderChart();
+      state.lastRenderedKey = "";
+      renderAnalysis(); renderChart(true);
     } catch (error) { if (request === state.detailRequest) showError(`读取记录失败：${error.message}`); }
   }
   async function refreshHistory() {
@@ -249,60 +328,150 @@
     if (magnitude >= 100000 || (magnitude > 0 && magnitude < .001)) return value.toExponential(1);
     return Number(value.toPrecision(4)).toLocaleString("zh-CN", {maximumFractionDigits: 4});
   }
-  function renderChart() {
+  function renderChart(force = false) {
     const history = state.scope === "history" && state.detail;
+    const samples = history ? state.detail.samples || [] : state.live;
+    const lastSeq = samples.length ? samples[samples.length - 1].seq : -1;
+    const renderKey = `${history ? "H" + state.detail?.session?.id : "L"}_${state.metric}_${state.temperatureSeries}_${samples.length}_${lastSeq}_${state.hoverX}`;
+    if (!force && renderKey === state.lastRenderedKey) return;
+    state.lastRenderedKey = renderKey;
+
+    const isCombo = state.metric === "temp_power";
+    const isTempMetric = state.metric === "temperature" || isCombo;
     const spec = {...specs[state.metric]};
-    $("temperature-series-label").hidden = state.metric !== "temperature";
-    if (state.metric === "temperature") {
+    $("temperature-series-label").hidden = !isTempMetric;
+    if (isTempMetric) {
       spec.key = state.temperatureSeries;
-      spec.label = $("temperature-series").selectedOptions[0].textContent;
+      if (!isCombo) spec.label = $("temperature-series").selectedOptions[0].textContent;
     }
     if (history && state.metric === "energy") { spec.key = "session_energy_j"; spec.label = "本次记录电能"; }
-    const samples = history ? state.detail.samples || [] : state.live;
+
     const canvas = $("signal-chart");
     const width = canvas.parentElement.clientWidth;
     const height = canvas.parentElement.clientHeight;
     const pixelRatio = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(width * pixelRatio)); canvas.height = Math.max(1, Math.round(height * pixelRatio));
+    canvas.width = Math.max(1, Math.round(width * pixelRatio));
+    canvas.height = Math.max(1, Math.round(height * pixelRatio));
     const ctx = canvas.getContext("2d");
     ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-    const points = samples.map((frame) => ({x: history ? frame.elapsed_s : frame.monitor_s, y: state.metric === "temperature" ? (frame[spec.key] ?? frame.temperature_c) : frame[spec.key], valid: state.metric === "temperature" ? frame.temperature_valid === true : frame.valid === true, stream: frame.stream_id, continuous: frame.interval_continuous, hostFlags: frame.host_flags || []}));
-    const good = points.filter((point) => point.valid && finite(point.x) && finite(point.y));
+
+    const points = samples.map((frame) => ({
+      x: history ? frame.elapsed_s : frame.monitor_s,
+      y: isTempMetric ? (frame[spec.key] ?? frame.temperature_c) : frame[spec.key],
+      p: frame.power_w,
+      i: frame.current_a,
+      valid: isTempMetric ? frame.temperature_valid === true : frame.valid === true,
+      pValid: frame.valid === true && finite(frame.power_w),
+      stream: frame.stream_id,
+      continuous: frame.interval_continuous,
+      flags: frame.quality_flags || []
+    }));
+    const good = points.filter((pt) => pt.valid && finite(pt.x) && finite(pt.y));
+
     $("chart-empty").hidden = good.length > 0;
     $("chart-empty").querySelector("strong").textContent = samples.length ? "当前曲线暂无有效数据" : history ? "这条记录还没有采样数据" : "等待第一帧数据";
-    $("chart-empty").querySelector("span:last-child").textContent = samples.length ? "无效值会保留记录，但不会连成正常曲线" : "数据到达后，曲线会自动更新";
     text("chart-title", history ? state.detail.session.name || "记录曲线" : "实时曲线");
     text("chart-unit", `${spec.label} / ${spec.unit}`);
-    canvas.setAttribute("aria-label", `${history ? "选中记录" : "实时"}${spec.label}随时间变化曲线，单位${spec.unit}`);
     $("scope-live").classList.toggle("selected", !history); $("scope-history").classList.toggle("selected", Boolean(history));
-    $("scope-live").setAttribute("aria-pressed", String(!history)); $("scope-history").setAttribute("aria-pressed", String(Boolean(history)));
     document.querySelectorAll("[data-metric]").forEach((button) => { button.classList.toggle("selected", button.dataset.metric === state.metric); button.setAttribute("aria-pressed", String(button.dataset.metric === state.metric)); });
     if (history) text("quality-status", `${number(state.detail.summary?.invalid_count, 0)} 帧无效 · 完整数据可导出`);
-    text("chart-range", history ? `横轴：本次记录经过时间 / s${state.detail.chart_thinned ? " · 曲线抽点，统计和导出全量" : ""}` : `最近 ${samples.length} 帧 · 横轴：监测时间 / s${state.metric === "energy" ? " · 设备重启后重新累计" : ""}`);
+    text("chart-range", history ? `横轴：本次记录经过时间 / s${state.detail.chart_thinned ? " · 曲线抽点，统计和导出全量" : ""}` : `最近 ${samples.length} 帧 · 鼠标悬停可查看精确读数`);
     if (!width || !height) return;
-    const pad = {left: width < 420 ? 49 : 60, right: 15, top: 14, bottom: 35};
+
+    const pad = {left: 60, right: isCombo ? 54 : 18, top: 18, bottom: 35};
     const plotWidth = width - pad.left - pad.right, plotHeight = height - pad.top - pad.bottom;
     let xMin = good.length ? Infinity : 0, xMax = good.length ? -Infinity : 10;
     let yMin = good.length ? Infinity : 0, yMax = good.length ? -Infinity : 1;
-    good.forEach((point) => { xMin = Math.min(xMin, point.x); xMax = Math.max(xMax, point.x); yMin = Math.min(yMin, point.y); yMax = Math.max(yMax, point.y); });
+    let pMax = 1.0;
+    good.forEach((pt) => { xMin = Math.min(xMin, pt.x); xMax = Math.max(xMax, pt.x); yMin = Math.min(yMin, pt.y); yMax = Math.max(yMax, pt.y); });
+    if (isCombo) {
+      points.forEach((pt) => { if (pt.pValid && pt.p > pMax) pMax = pt.p; });
+      pMax *= 1.15;
+    }
+    const run = history ? state.detail?.dissolution : state.status?.dissolution;
+    if (isTempMetric && run && finite(run.baseline_c)) {
+      yMin = Math.min(yMin, run.baseline_c);
+      yMax = Math.max(yMax, run.baseline_c);
+    }
     if (xMin === xMax) { xMin -= .5; xMax += .5; }
-    const yPad = Math.max((yMax - yMin) * .15, (state.metric === "temperature" ? .01 : Math.abs(yMax) * .015), .0001);
+    const yPad = Math.max((yMax - yMin) * .16, (isTempMetric ? .015 : Math.abs(yMax) * .015), .0001);
     yMin -= yPad; yMax += yPad;
     const xPos = (x) => pad.left + (x - xMin) / (xMax - xMin) * plotWidth;
     const yPos = (y) => pad.top + plotHeight - (y - yMin) / (yMax - yMin) * plotHeight;
+    const pPos = (p) => pad.top + plotHeight - Math.max(0, p) / pMax * plotHeight;
+
     ctx.font = "10px 'Segoe UI', 'Microsoft YaHei', sans-serif"; ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const y = pad.top + plotHeight * i / 4;
       ctx.strokeStyle = "#eaf0f4"; ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(width - pad.right, y); ctx.stroke();
-      ctx.fillStyle = "#8b9aa6"; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(axisNumber(yMax - (yMax - yMin) * i / 4), pad.left - 9, y);
+      ctx.fillStyle = "#8b9aa6"; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillText(axisNumber(yMax - (yMax - yMin) * i / 4), pad.left - 8, y);
+      if (isCombo) {
+        ctx.fillStyle = "#dc7c3d"; ctx.textAlign = "left";
+        ctx.fillText(axisNumber(pMax * (1 - i / 4)) + "W", width - pad.right + 6, y);
+      }
     }
     const tickCount = width < 450 ? 3 : 5;
     for (let i = 0; i <= tickCount; i++) {
       const value = xMin + (xMax - xMin) * i / tickCount;
       ctx.fillStyle = "#8b9aa6"; ctx.textAlign = i === 0 ? "left" : i === tickCount ? "right" : "center"; ctx.textBaseline = "top";
-      ctx.fillText(axisNumber(value), xPos(value), height - pad.bottom + 12);
+      ctx.fillText(axisNumber(value) + "s", xPos(value), height - pad.bottom + 12);
     }
-    ctx.save(); ctx.beginPath(); ctx.rect(pad.left - 3, pad.top - 3, plotWidth + 6, plotHeight + 6); ctx.clip();
+
+    ctx.save(); ctx.beginPath(); ctx.rect(pad.left - 2, pad.top - 2, plotWidth + 4, plotHeight + 4); ctx.clip();
+
+    // Draw baseline horizontal reference line in dissolution mode
+    if (isTempMetric && run && finite(run.baseline_c)) {
+      const by = yPos(run.baseline_c);
+      ctx.save();
+      ctx.strokeStyle = "#23765c"; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(pad.left, by); ctx.lineTo(width - pad.right, by); ctx.stroke();
+      ctx.fillStyle = "#23765c"; ctx.textAlign = "left"; ctx.textBaseline = "bottom";
+      ctx.fillText(`基准 ${number(run.baseline_c, 3)}℃`, pad.left + 6, by - 3);
+      ctx.restore();
+    }
+
+    // Draw event vertical markers (heat_on, heat_off, peak, cal_on, cal_off, cal_peak)
+    if (run && Array.isArray(run.events) && samples.length) {
+      const sessionFrame = history ? null : samples.find((f) => finite(f.elapsed_s));
+      const offset = history ? 0 : (sessionFrame ? sessionFrame.monitor_s - sessionFrame.elapsed_s : 0);
+      run.events.forEach((ev) => {
+        const ex = ev.elapsed_s + offset;
+        if (ex >= xMin && ex <= xMax) {
+          const px = xPos(ex);
+          ctx.save();
+          ctx.strokeStyle = ev.kind.includes("peak") ? "#b43e3e90" : "#376b9270";
+          ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(px, pad.top); ctx.lineTo(px, pad.top + plotHeight); ctx.stroke();
+          ctx.fillStyle = ev.kind.includes("peak") ? "#b43e3e" : "#376b92";
+          ctx.textAlign = "left"; ctx.textBaseline = "top";
+          ctx.fillText(ev.label, px + 3, pad.top + 3);
+          ctx.restore();
+        }
+      });
+    }
+
+    // Draw power shaded area in combo mode
+    if (isCombo) {
+      ctx.fillStyle = "#dc7c3d22";
+      ctx.strokeStyle = "#dc7c3d88";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      let started = false;
+      points.forEach((pt) => {
+        if (!pt.pValid || !finite(pt.x)) return;
+        const px = xPos(pt.x), py = pPos(pt.p);
+        if (!started) { ctx.moveTo(px, pad.top + plotHeight); ctx.lineTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      });
+      if (started) {
+        const lastP = [...points].reverse().find(pt => pt.pValid && finite(pt.x));
+        if (lastP) ctx.lineTo(xPos(lastP.x), pad.top + plotHeight);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+
+    // Main line
     ctx.strokeStyle = spec.color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.beginPath();
     let previous = null;
     points.forEach((point) => {
@@ -312,7 +481,31 @@
       previous = point;
     });
     ctx.stroke();
-    if (good.length) { const last = good[good.length - 1]; ctx.fillStyle = spec.color; ctx.beginPath(); ctx.arc(xPos(last.x), yPos(last.y), 3, 0, Math.PI * 2); ctx.fill(); }
+
+    if (good.length) {
+      const last = good[good.length - 1];
+      ctx.fillStyle = spec.color; ctx.beginPath(); ctx.arc(xPos(last.x), yPos(last.y), 3, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Crosshair hover tooltip
+    const tooltip = $("chart-tooltip");
+    if (state.hoverX !== null && good.length) {
+      const targetT = xMin + ((state.hoverX - pad.left) / plotWidth) * (xMax - xMin);
+      let nearest = good[0], bestDist = Math.abs(good[0].x - targetT);
+      for (let i = 1; i < good.length; i++) {
+        const d = Math.abs(good[i].x - targetT);
+        if (d < bestDist) { bestDist = d; nearest = good[i]; }
+      }
+      const cx = xPos(nearest.x), cy = yPos(nearest.y);
+      ctx.strokeStyle = "#122d4655"; ctx.setLineDash([2, 2]); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(cx, pad.top); ctx.lineTo(cx, pad.top + plotHeight); ctx.stroke();
+      ctx.fillStyle = "#fff"; ctx.strokeStyle = spec.color; ctx.setLineDash([]); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      tooltip.hidden = false;
+      tooltip.innerHTML = `时间: ${number(nearest.x, 1)} s<br>${isTempMetric ? "温度" : spec.label}: ${number(nearest.y, spec.decimals)} ${isTempMetric ? "°C" : spec.unit}${finite(nearest.p) ? `<br>功率: ${number(nearest.p, 3)} W · 电流: ${number(nearest.i, 3)} A` : ""}`;
+    } else {
+      tooltip.hidden = true;
+    }
     ctx.restore();
   }
   async function poll() {
@@ -332,9 +525,37 @@
       showError(error.name === "AbortError" ? "平台响应超时，正在等待恢复。" : `连接平台失败：${error.message}`);
     } finally { window.setTimeout(poll, 300); }
   }
-  $("temperature-series").addEventListener("change", () => {
-    state.temperatureSeries = $("temperature-series").value; renderChart();
+
+  // Mode Tabs
+  $("tab-dissolution").addEventListener("click", () => {
+    $("tab-dissolution").classList.add("selected"); $("tab-regular").classList.remove("selected");
+    $("pane-dissolution").hidden = false; $("pane-regular").hidden = true;
   });
+  $("tab-regular").addEventListener("click", () => {
+    $("tab-regular").classList.add("selected"); $("tab-dissolution").classList.remove("selected");
+    $("pane-regular").hidden = false; $("pane-dissolution").hidden = true;
+  });
+
+  // Solute preset autofill
+  $("solute-preset").addEventListener("change", () => {
+    const val = $("solute-preset").value;
+    if (val === "custom") { $("dissolution-solute").value = ""; $("dissolution-solute").focus(); return; }
+    const [name, mm] = val.split("|");
+    $("dissolution-solute").value = name;
+    $("dissolution-molar-mass").value = mm;
+    $("dissolution-name").value = `${name}溶解热测定`;
+  });
+
+  // Canvas hover events
+  const canvasEl = $("signal-chart");
+  canvasEl.addEventListener("mousemove", (e) => {
+    const rect = canvasEl.getBoundingClientRect();
+    state.hoverX = e.clientX - rect.left;
+    renderChart(true);
+  });
+  canvasEl.addEventListener("mouseleave", () => { state.hoverX = null; renderChart(true); });
+
+  $("temperature-series").addEventListener("change", () => { state.temperatureSeries = $("temperature-series").value; renderChart(true); });
   $("measurement-form").addEventListener("submit", async event => {
     event.preventDefault();
     if (state.busy || state.status?.active) return;
@@ -345,16 +566,21 @@
         if (parts.length !== 2 || parts.some(v => !Number.isFinite(Number(v)))) throw new Error("每行需要两个数值，依次为探头原始均值和参考温度。");
         return {probe_c: Number(parts[0]), reference_c: Number(parts[1])};
       });
+      const envKRaw = $("environment-k").value.trim();
       await api("/api/measurement-settings", {method: "PUT", body: JSON.stringify({
         wire_resistance_ohms: Number($("wire-resistance").value),
-        reference_name: $("reference-name").value.trim(), temperature_points
+        reference_name: $("reference-name").value.trim(),
+        environment_k_j_per_k: envKRaw ? Number(envKRaw) : null,
+        environment_volume_ml: Number($("environment-volume").value || 200),
+        temperature_points
       })});
-      text("measurement-result", "校准已保存，将应用到后续采样和新实验。");
+      text("measurement-result", "校准与环境参数已保存，将应用到后续采样和新实验。");
       state.status = await api("/api/status");
       state.settingsLoaded = false;
-    } catch (error) { text("measurement-result", `保存失败，已保存参数继续生效。${error.message}`); }
+    } catch (error) { text("measurement-result", `保存失败：${error.message}`); }
     finally { state.busy = false; renderStatus(); }
   });
+
   $("record-form").addEventListener("submit", async (event) => {
     event.preventDefault(); if (state.busy || state.status?.active) return;
     const name = $("experiment-name").value.trim(); if (!name) { $("experiment-name").focus(); return; }
@@ -366,8 +592,9 @@
       if (state.status.active) await selectSession(state.status.active.id);
       showError("");
     } catch (error) { showError(`无法开始记录：${error.message}`); }
-    finally { state.busy = false; renderStatus(); renderChart(); }
+    finally { state.busy = false; renderStatus(); renderChart(true); }
   });
+
   $("dissolution-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (state.busy || state.status?.active) return;
@@ -377,33 +604,55 @@
       const name = $("dissolution-name").value.trim();
       const solute = $("dissolution-solute").value.trim();
       if (!name || !solute) throw new Error("请填写实验名称和溶质。");
+      const useFixedK = $("dissolution-k-mode").value === "fixed";
+      const envK = Number($("environment-k").value || state.status?.settings?.environment_k_j_per_k || 0);
+      if (useFixedK && (!Number.isFinite(envK) || envK <= 0)) {
+        throw new Error("您选择了固定环境 K 值模式，请先在上方“测量校准与环境 K 值设定”中填写或完成一次标定。");
+      }
       const session = await api("/api/sessions", {method: "POST", body: JSON.stringify({
-        name, dissolution: {solute, mass_g: Number($("dissolution-mass").value),
-          molar_mass_g_mol: Number($("dissolution-molar-mass").value)}
+        name, dissolution: {
+          solute,
+          mass_g: Number($("dissolution-mass").value),
+          molar_mass_g_mol: Number($("dissolution-molar-mass").value),
+          solvent_volume_ml: Number($("dissolution-volume").value || 200),
+          fixed_k_j_per_k: useFixedK ? envK : null
+        }
       })});
       state.status = await api("/api/status");
       state.scope = "live";
-      state.metric = "temperature";
-      state.temperatureSeries = "temperature_raw_c";
-      $("temperature-series").value = state.temperatureSeries;
+      state.metric = "temp_power";
+      state.lastNotifiedPhase = "";
       await refreshHistory(); await selectSession(session.id);
     } catch (error) { text("dissolution-message", error.message); }
-    finally { state.busy = false; renderStatus(); renderChart(); }
+    finally { state.busy = false; renderStatus(); renderChart(true); }
   });
-  async function advanceDissolution(action) {
+
+  async function advanceDissolution(action, extra = {}) {
     if (state.busy || !state.status?.active) return;
     state.busy = true; renderStatus();
     text("dissolution-message", "");
     try {
       await api(`/api/sessions/${state.status.active.id}/dissolution`, {method: "POST",
-        body: JSON.stringify({action})});
+        body: JSON.stringify({action, ...extra})});
       state.status = await api("/api/status");
+      renderChart(true);
     } catch (error) { text("dissolution-message", error.message); }
     finally { state.busy = false; renderStatus(); }
   }
   $("dissolution-next").addEventListener("click", () => advanceDissolution($("dissolution-next").dataset.action));
+  $("dissolution-next-batch").addEventListener("click", () => {
+    const m = Number($("next-batch-mass").value);
+    if (!Number.isFinite(m) || m <= 0) { text("dissolution-message", "请输入有效的下一份样品质量（g）。"); return; }
+    advanceDissolution("next_batch", {mass_g: m});
+  });
   $("dissolution-demo").addEventListener("click", () => advanceDissolution("demo_switch"));
-  $("dissolution-save").addEventListener("click", () => $("stop-record").click());
+  $("dissolution-save").addEventListener("click", () => {
+    const phase = state.status?.dissolution?.phase;
+    if (phase && !["complete", "failed"].includes(phase)) {
+      if (!window.confirm("当前溶解热实验尚未完成最终结算，确定要提前结束并保存吗？")) return;
+    }
+    $("stop-record").click();
+  });
   $("stop-record").addEventListener("click", async () => {
     if (state.busy || !state.status?.active) return;
     const stoppedId = state.status.active.id;
@@ -411,14 +660,15 @@
     try {
       await api("/api/sessions/stop", {method: "POST", body: "{}"});
       state.status = await api("/api/status");
+      state.settingsLoaded = false;
       await refreshHistory(); await selectSession(stoppedId, true); showError("");
     } catch (error) { showError(`无法停止记录：${error.message}`); }
-    finally { state.busy = false; renderStatus(); renderChart(); }
+    finally { state.busy = false; renderStatus(); renderChart(true); }
   });
-  $("scope-live").addEventListener("click", () => { state.scope = "live"; renderStatus(); renderChart(); });
-  $("scope-history").addEventListener("click", () => { if (state.detail) { state.scope = "history"; renderChart(); } });
-  $("chart-tabs").addEventListener("click", (event) => { const button = event.target.closest("[data-metric]"); if (button) { state.metric = button.dataset.metric; renderChart(); } });
+  $("scope-live").addEventListener("click", () => { state.scope = "live"; renderStatus(); renderChart(true); });
+  $("scope-history").addEventListener("click", () => { if (state.detail) { state.scope = "history"; renderChart(true); } });
+  $("chart-tabs").addEventListener("click", (event) => { const button = event.target.closest("[data-metric]"); if (button) { state.metric = button.dataset.metric; renderChart(true); } });
   $("refresh-history").addEventListener("click", () => refreshHistory().catch((error) => showError(error.message)));
-  window.addEventListener("resize", renderChart);
-  renderStatus(); renderChart(); poll();
+  window.addEventListener("resize", () => renderChart(true));
+  renderStatus(); renderChart(true); poll();
 })();

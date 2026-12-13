@@ -20,8 +20,10 @@ class Monitor:
         self.lock = threading.RLock()
         self.store = Store(db_path)
         self.settings = self.store.settings()
+        self.settings.setdefault('environment_k_j_per_k', None)
+        self.settings.setdefault('environment_volume_ml', 200.0)
         self.temperature = TemperatureProcessor(self.settings, ticks_period)
-        self.samples = deque(maxlen=600)
+        self.samples = deque(maxlen=900)
         self.latest = None
         self.connection, self.message = 'waiting', '等待设备数据'
         self.active_id = None
@@ -37,6 +39,19 @@ class Monitor:
         self.device_config = {}
         self.stop_event = threading.Event()
         self.thread = None
+        self._ports_cache = []
+        self._ports_ts = 0.0
+
+    def cached_ports(self):
+        now = time.monotonic()
+        if now - self._ports_ts > 4.0:
+            self._ports_ts = now
+            try:
+                from serial.tools import list_ports
+                self._ports_cache = [{'device': p.device, 'description': p.description} for p in list_ports.comports()]
+            except Exception:
+                pass
+        return self._ports_cache
 
     def start(self):
         if self.mode != 'manual':
@@ -140,13 +155,20 @@ class Monitor:
             if self.active_id is None:
                 raise ValueError('没有正在记录的实验。')
             sid = self.active_id
+            # Auto-persist calibrated K into environment settings when a run completes
+            if self.dissolution and self.dissolution.result and self.dissolution.result.get('k_j_per_k'):
+                res = self.dissolution.result
+                if res.get('k_method') == 'equilibrium_total_heat':
+                    self.settings['environment_k_j_per_k'] = round(res['k_j_per_k'], 3)
+                    self.settings['environment_volume_ml'] = res.get('solvent_volume_ml', 200.0)
+                    self.store.save_settings(self.settings)
             self.store.finish(sid)
             self.active_id = None
             self.dissolution = None
             self.demo_power = False
             return self.store.session(sid)
 
-    def dissolution_action(self, session_id, action):
+    def dissolution_action(self, session_id, action, extra=None):
         with self.lock:
             if self.dissolution is None or self.active_id != session_id:
                 raise ValueError('这次溶解热实验已结束或尚未开始。')
@@ -159,7 +181,7 @@ class Monitor:
                     raise ValueError('请先准备相应的加热阶段。')
                 self.demo_power = not self.demo_power
             else:
-                self.dissolution.action(action, self.monitor_time - self.session_origin)
+                self.dissolution.action(action, self.monitor_time - self.session_origin, extra)
             snapshot = self.dissolution.snapshot()
             with self.store.db:
                 self.store.save_dissolution(session_id, snapshot)
@@ -194,7 +216,6 @@ class Monitor:
             extra_flags = []
             dt = 0.0
             if previous is not None:
-                # A repeated sequence is a duplicate unless an explicit new stream occurred.
                 if frame['seq'] == previous['seq'] and not self.pending_break:
                     return False
                 raw_delta = frame['sample_ticks_ms'] - previous['sample_ticks_ms']
@@ -215,7 +236,6 @@ class Monitor:
                         continuous = False
                         extra_flags.append('TIME_GAP')
                 self.monitor_time += dt
-            # Preserve device validity separately from host observations about missing intervals.
             frame['device_valid'] = frame['valid']
             frame['host_flags'] = extra_flags
             correct_electrical(frame, self.settings['wire_resistance_ohms'])
@@ -266,7 +286,10 @@ class Monitor:
         self.ingest(json.dumps({'event': 'ready', 'shunt_ohms': 0.1, 'divider_ratio': 5.0,
                                 'temperature_resolution_bits': 12, 'buffer_on': False, 'demo': True}))
         seq, energy = 0, 0.0
-        temperature, off_start, calibration_base = 25.0, None, None
+        temperature = 25.0
+        off_start = cal_base = cal_off_start = None
+        last_batch_count = 1
+        batch_drop_t = None
         while not self.stop_event.is_set():
             t = seq * 0.3
             source = 5 + 0.03 * math.sin(t / 7)
@@ -275,25 +298,41 @@ class Monitor:
                 run = self.dissolution
                 if run is None:
                     temperature = 25 + .6 * math.sin((seq // 3) * .9 / 30)
-                    off_start = calibration_base = None
+                    off_start = cal_base = cal_off_start = batch_drop_t = None
+                    last_batch_count = 1
                 else:
                     phase = run.phase
                     source, current = (5.0, 2.0) if self.demo_power else (0.0, 0.0)
-                    if phase == 'baseline' or phase == 'await_heating':
+                    if len(run.batches) != last_batch_count:
+                        last_batch_count = len(run.batches)
+                        batch_drop_t = self.monitor_time
+                    if phase in ('baseline', 'await_heating'):
                         temperature = 25.0
                     elif phase == 'heating' and self.demo_power:
-                        seconds = self.monitor_time - self.session_origin - run.compensation.start
-                        temperature = max(24.5, 25 - seconds / 10) if seconds < 10 else 24.5 + (seconds - 10) / 30
+                        if batch_drop_t is not None:
+                            dt_b = self.monitor_time - batch_drop_t
+                            temperature = max(24.6, 25.0 - dt_b * 0.08) if dt_b < 5 else 24.6 + (dt_b - 5) * 0.025
+                        else:
+                            seconds = self.monitor_time - self.session_origin - run.compensation.start
+                            temperature = max(24.5, 25 - seconds / 10) if seconds < 10 else 24.5 + (seconds - 10) / 30
                     elif phase == 'afterheat':
                         if off_start is None:
                             off_start = self.monitor_time
                         seconds = self.monitor_time - off_start
-                        temperature = min(25.19, 25.0 + seconds * 0.022) - max(0, seconds - 10) * 0.019
+                        temperature = min(25.13, 25.0 + seconds * 0.020) - max(0, seconds - 8) * 0.015
                     elif phase == 'await_calibration':
-                        calibration_base = temperature
+                        cal_base = temperature
+                        cal_off_start = None
                     elif phase == 'calibrating' and self.demo_power:
                         seconds = self.monitor_time - self.session_origin - run.calibration.start
-                        temperature = calibration_base + seconds * 0.024
+                        temperature = (cal_base or 25.0) + max(0.0, seconds - 2.0) * 0.011
+                    elif phase == 'calibrating_afterheat':
+                        if cal_off_start is None:
+                            cal_off_start = self.monitor_time
+                            cal_base = temperature
+                        seconds = self.monitor_time - cal_off_start
+                        # Residual heat continues to push temperature up for ~7s before settling
+                        temperature = min((cal_base or 25.4) + 0.08, (cal_base or 25.4) + seconds * 0.015) - max(0, seconds - 7) * 0.012
             shunt = current * 0.1
             power = (source - shunt) * current
             if seq:
@@ -341,7 +380,6 @@ class Monitor:
             try:
                 handle = serial.Serial(port=None, baudrate=self.baud, timeout=0.3,
                                        exclusive=True if os.name == 'posix' else None)
-                # No writes, no REPL commands, and no intentional reset pulse.
                 handle.dtr = False
                 handle.rts = False
                 handle.port = self.port
@@ -361,8 +399,6 @@ class Monitor:
                         buffer.clear()
                         self.note('串口行超过长度限制，等待下一行', broken=True)
             except sqlite3.Error:
-                # Do not retry a partially processed sample after storage failure.
-                # Restarting the service closes the old recording as interrupted.
                 raise
             except Exception as exc:
                 self.note('串口连接中断，将重试：' + str(exc), 'disconnected', True)

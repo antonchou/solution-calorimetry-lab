@@ -4,18 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>热实验 · 实时监测与分析</title>
+  <title>热实验 · 实时监测与溶解热量热平台</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="热实验首页"><span class="brand-icon" aria-hidden="true">∿</span><span>热实验 <small>HEATER MONITOR</small></span></a>
+    <a class="brand" href="/" aria-label="热实验首页"><span class="brand-icon" aria-hidden="true">∿</span><span>热实验 <small>HEATER MONITOR · CALORIMETRY</small></span></a>
     <div class="top-status"><span id="mode-badge" class="pill">连接中</span><span id="connection" class="connection"><i></i><span>等待设备</span></span></div>
   </header>
   <main>
     <section class="intro">
-      <div><p class="eyebrow">实验工作台 / 电功测量</p><h1>看见每一刻的能量变化</h1><p class="subtitle">实时采集 · 实验记录 · 数据分析</p></div>
+      <div><p class="eyebrow">物理化学量热工作台 / 电补偿法溶解热测定</p><h1>看见每一刻的能量与余热变化</h1><p class="subtitle">实时采集 · 连续多批加样 · 余热峰值追踪 · 环境 K 值标定</p></div>
       <div class="device-meta"><span>最近一帧</span><strong id="last-update">—</strong><small id="frame-meta">等待 ESP32 数据</small></div>
     </section>
     <div id="notice" class="notice" role="status" hidden></div>
@@ -30,7 +30,7 @@
       <article class="metric"><span class="metric-label">设备原始累计电能</span><div><strong id="value-device-energy">—</strong><span class="unit">J</span></div><small>固件累计，含外部导线损耗</small></article>
     </section>
     <details class="measurement-panel panel">
-      <summary>测量校准与温度处理</summary>
+      <summary>测量校准、导线电阻与环境 K 值设定</summary>
       <p id="calibration-status" class="calibration-message">等待校准状态</p>
       <p id="calibration-window" class="calibration-message">等待温度采样</p>
       <form id="measurement-form" class="measurement-form">
@@ -42,74 +42,133 @@
           <input id="reference-name" maxlength="200" placeholder="仪器型号或编号">
           <small>将参考探头与 DS18B20 放在同一充分搅拌的恒温液体中。</small>
         </label>
+        <label>已标定环境体系热容 K / (J·K⁻¹)（选填，留空则每次实验现场标定）
+          <input id="environment-k" type="number" min="1" max="100000" step="any" placeholder="例如：980.5">
+          <small>完成一次标定后自动记录于此；固定溶剂容积下可直接复用此 K 值。</small>
+        </label>
+        <label>默认溶剂容积 / mL
+          <input id="environment-volume" type="number" min="1" max="50000" step="any" value="200">
+          <small>默认 200 mL 蒸馏水，与实验装液量保持一致。</small>
+        </label>
         <label class="calibration-points">温度校准点，每行填写“探头原始均值, 参考温度”
-          <textarea id="temperature-points" rows="5" placeholder="在至少两个不同恒温点采集后填写；留空使用原始温标"></textarea>
+          <textarea id="temperature-points" rows="4" placeholder="在至少两个不同恒温点采集后填写；留空使用原始温标"></textarea>
           <small>建议采集覆盖实验温区的 3 至 5 个点，每点稳定后取均值。校准与拟合估计均保留原始读数。</small>
         </label>
-        <button id="save-measurement" type="submit" class="button primary">保存校准</button>
+        <button id="save-measurement" type="submit" class="button primary">保存校准与环境参数</button>
         <p id="measurement-result" class="calibration-message" role="status"></p>
       </form>
-      <p class="calibration-message">温度采用最近 5 次独立转换的局部线性拟合。显示小数位用于观察估计值，实际测温误差须通过参考仪器验证。记录期间使用固定校准参数。</p>
     </details>
     <section class="panel dissolution-panel" aria-labelledby="dissolution-title">
-      <div class="section-header"><h2 id="dissolution-title">溶解热实验</h2><a href="/guide" target="_blank" rel="noopener">使用说明</a></div>
-      <p class="panel-description">记录基准温度，测断电后的余温，再用同一杯溶液标定本次 K。</p>
-      <form id="dissolution-form" class="dissolution-form">
-        <label>实验名称<input id="dissolution-name" maxlength="120" value="氯化钾溶解热" required></label>
-        <label>溶质<input id="dissolution-solute" maxlength="80" value="氯化钾" required></label>
-        <label>本次加入质量（g）<input id="dissolution-mass" type="number" min="0.001" max="10000" step="any" required></label>
-        <label>摩尔质量（g/mol）<input id="dissolution-molar-mass" type="number" min="0.001" max="10000" step="any" value="74.55" required></label>
-        <button id="dissolution-start" class="button primary" type="submit">开始溶解热实验</button>
-      </form>
-      <div id="dissolution-run" hidden>
-        <p id="dissolution-step" class="dissolution-instruction"></p>
-        <dl id="dissolution-live-values" class="dissolution-values"></dl>
-        <p id="dissolution-fit" class="panel-description"></p>
-        <p id="dissolution-quality" class="dissolution-warning"></p>
-        <div class="dissolution-actions">
-          <button id="dissolution-next" class="button primary" type="button" hidden></button>
-          <button id="dissolution-demo" class="button secondary" type="button" hidden></button>
-          <button id="dissolution-save" class="button secondary" type="button">结束并保存记录</button>
+      <div class="section-header">
+        <div>
+          <h2 id="dissolution-title">溶解热实验（支持单次或同杯连续多批加样）</h2>
+          <p class="panel-description">固定溶液容积，测出断电后余温全部释放的最高温升，标定环境 K 值并消除余热系统误差。</p>
+        </div>
+        <div class="mode-switcher" role="tablist" aria-label="实验模式">
+          <button type="button" id="tab-dissolution" class="selected" role="tab" aria-selected="true">溶解热向导</button>
+          <button type="button" id="tab-regular" role="tab" aria-selected="false">常规电功记录</button>
+          <a href="/guide" target="_blank" rel="noopener" class="guide-link">实验说明 ↗</a>
         </div>
       </div>
-      <p id="dissolution-message" class="dissolution-warning" role="status"></p>
+
+      <div id="pane-dissolution">
+        <form id="dissolution-form" class="dissolution-form">
+          <label>实验名称<input id="dissolution-name" maxlength="120" value="硝酸钾溶解热测定" required></label>
+          <label>常用溶质预设
+            <select id="solute-preset">
+              <option value="硝酸钾|101.10">硝酸钾 KNO₃ (101.10)</option>
+              <option value="氯化钾|74.55">氯化钾 KCl (74.55)</option>
+              <option value="氯化铵|53.49">氯化铵 NH₄Cl (53.49)</option>
+              <option value="无水硫酸铜|159.61">无水硫酸铜 CuSO₄ (159.61)</option>
+              <option value="custom">自定义溶质...</option>
+            </select>
+          </label>
+          <label>溶质名称<input id="dissolution-solute" maxlength="80" value="硝酸钾" required></label>
+          <label>第 1 份加入质量（g）<input id="dissolution-mass" type="number" min="0.001" max="10000" step="any" value="2.5" required></label>
+          <label>摩尔质量（g/mol）<input id="dissolution-molar-mass" type="number" min="0.001" max="10000" step="any" value="101.10" required></label>
+          <label>溶剂容积（mL）<input id="dissolution-volume" type="number" min="1" max="50000" step="any" value="200" required></label>
+          <label>环境 K 值模式
+            <select id="dissolution-k-mode">
+              <option value="calibrate">本次实验现场标定 K（推荐）</option>
+              <option value="fixed">使用已标定的固定环境 K 值</option>
+            </select>
+          </label>
+          <button id="dissolution-start" class="button primary" type="submit">开始溶解热实验</button>
+        </form>
+
+        <div id="dissolution-run" hidden>
+          <ol id="dissolution-stepper" class="stepper" aria-label="实验进度">
+            <li data-step="baseline">1. 稳基准</li>
+            <li data-step="heating">2. 加样补偿</li>
+            <li data-step="afterheat">3. 测余温</li>
+            <li data-step="calibrating">4. 标定 K</li>
+            <li data-step="complete">5. 完成</li>
+          </ol>
+          <p id="dissolution-step" class="dissolution-instruction"></p>
+          <dl id="dissolution-live-values" class="dissolution-values"></dl>
+
+          <div id="next-batch-box" class="next-batch-box" hidden>
+            <strong>连续加样（论文 2.4.1 步骤 6）：</strong>
+            <span>当前第 <em id="cur-batch-num">1</em> 批回温至基准时，可不断电直接记录本批电功并投入下一份样品：</span>
+            <input id="next-batch-mass" type="number" min="0.001" max="10000" step="any" placeholder="下一份质量 (g)" value="1.5">
+            <button id="dissolution-next-batch" class="button secondary" type="button">记录本批并投入下一份</button>
+          </div>
+
+          <p id="dissolution-fit" class="panel-description"></p>
+          <p id="dissolution-quality" class="dissolution-warning"></p>
+          <div class="dissolution-actions">
+            <button id="dissolution-next" class="button primary" type="button" hidden></button>
+            <button id="dissolution-demo" class="button secondary" type="button" hidden></button>
+            <button id="dissolution-save" class="button secondary" type="button">结束并保存记录</button>
+          </div>
+        </div>
+        <p id="dissolution-message" class="dissolution-warning" role="status"></p>
+      </div>
+
+      <div id="pane-regular" hidden>
+        <p id="record-state" class="panel-description" style="margin-top:12px;">先观察读数，再开始常规电能与温度记录。</p>
+        <form id="record-form" class="record-form">
+          <label>实验名称<input id="experiment-name" maxlength="120" placeholder="例如：5 V 恒定功率加热测试" autocomplete="off" required></label>
+          <label class="notes-label">备注 <span>选填</span><input id="experiment-notes" maxlength="2000" placeholder="电源设置、接线与样品信息" autocomplete="off"></label>
+          <button id="start-record" type="submit" class="button primary">开始记录</button>
+          <button id="stop-record" type="button" class="button secondary" disabled>停止记录</button>
+        </form>
+        <p class="record-note"><span aria-hidden="true">ⓘ</span> 开始、停止记录只影响数据保存，<strong>不会打开或关闭加热棒电源。</strong></p>
+      </div>
     </section>
-    <section class="record-panel panel" aria-labelledby="record-title">
-      <div class="record-heading"><span class="section-number">01</span><div><h2 id="record-title">实验记录</h2><p id="record-state">先观察读数，再开始记录。</p></div></div>
-      <form id="record-form" class="record-form">
-        <label>实验名称<input id="experiment-name" maxlength="120" placeholder="例如：5 V 稳定负载测试" autocomplete="off" required></label>
-        <label class="notes-label">备注 <span>选填</span><input id="experiment-notes" maxlength="2000" placeholder="电源设置、接线与样品信息" autocomplete="off"></label>
-        <button id="start-record" type="submit" class="button primary">开始记录</button>
-        <button id="stop-record" type="button" class="button secondary" disabled>停止记录</button>
-      </form>
-      <p class="record-note"><span aria-hidden="true">ⓘ</span> 开始、停止记录只影响数据保存，<strong>不会打开或关闭加热棒电源。</strong></p>
-    </section>
+
     <div class="workspace">
       <section class="chart-panel panel" aria-labelledby="chart-title">
-        <div class="section-header"><div><p class="eyebrow">信号趋势</p><h2 id="chart-title">实时曲线</h2></div><div class="segmented" aria-label="曲线数据来源"><button type="button" id="scope-live" class="selected" aria-pressed="true">实时</button><button type="button" id="scope-history" aria-pressed="false" disabled>记录</button></div></div>
-        <div class="chart-toolbar"><div id="chart-tabs" class="chart-tabs" role="group" aria-label="选择测量曲线"><button type="button" data-metric="voltage" class="selected" aria-pressed="true">电压 <span>U</span></button><button type="button" data-metric="current" aria-pressed="false">电流 <span>I</span></button><button type="button" data-metric="power" aria-pressed="false">功率 <span>P</span></button><button type="button" data-metric="temperature" aria-pressed="false">温度 <span>T</span></button><button type="button" data-metric="energy" aria-pressed="false">电能 <span>E</span></button></div><span id="chart-unit" class="chart-unit">加热棒电压 / V</span></div>
-        <label id="temperature-series-label" class="temperature-series" hidden>温度曲线 <select id="temperature-series"><option value="temperature_estimate_c">拟合估计</option><option value="temperature_calibrated_c">校准读数</option><option value="temperature_raw_c">探头原始读数</option></select></label>
-        <div id="chart-wrap" class="chart-wrap"><canvas id="signal-chart" role="img" aria-label="加热棒电压随时间变化曲线"></canvas><div id="chart-empty" class="chart-empty"><span class="empty-wave" aria-hidden="true">∿</span><strong>等待第一帧数据</strong><span>设备连接后，曲线会自动更新</span></div></div>
+        <div class="section-header"><div><p class="eyebrow">信号趋势与事件标线</p><h2 id="chart-title">实时曲线</h2></div><div class="segmented" aria-label="曲线数据来源"><button type="button" id="scope-live" class="selected" aria-pressed="true">实时</button><button type="button" id="scope-history" aria-pressed="false" disabled>记录</button></div></div>
+        <div class="chart-toolbar"><div id="chart-tabs" class="chart-tabs" role="group" aria-label="选择测量曲线"><button type="button" data-metric="temp_power" class="selected" aria-pressed="true">温功同屏 <span>T+P</span></button><button type="button" data-metric="temperature" aria-pressed="false">温度 <span>T</span></button><button type="button" data-metric="power" aria-pressed="false">功率 <span>P</span></button><button type="button" data-metric="voltage" aria-pressed="false">电压 <span>U</span></button><button type="button" data-metric="current" aria-pressed="false">电流 <span>I</span></button><button type="button" data-metric="energy" aria-pressed="false">电能 <span>E</span></button></div><span id="chart-unit" class="chart-unit">温度 (°C) & 功率 (W)</span></div>
+        <label id="temperature-series-label" class="temperature-series">温度源 <select id="temperature-series"><option value="temperature_estimate_c">拟合估计</option><option value="temperature_calibrated_c">校准读数</option><option value="temperature_raw_c">探头原始读数</option></select></label>
+        <div id="chart-wrap" class="chart-wrap"><canvas id="signal-chart" role="img" aria-label="实验参数随时间变化曲线"></canvas><div id="chart-tooltip" class="chart-tooltip" hidden></div><div id="chart-empty" class="chart-empty"><span class="empty-wave" aria-hidden="true">∿</span><strong>等待第一帧数据</strong><span>设备连接后，曲线会自动更新</span></div></div>
         <div class="chart-footer"><span id="chart-range">最近的采样窗口</span><span id="quality-status">—</span></div>
       </section>
       <aside class="history-panel panel" aria-labelledby="history-title"><div class="section-header"><div><p class="eyebrow">实验档案</p><h2 id="history-title">历史记录</h2></div><button id="refresh-history" class="icon-button" type="button" title="刷新记录" aria-label="刷新记录">↻</button></div><p class="panel-description">选择记录，查看曲线与统计。</p><div id="history-list" class="history-list"><p class="empty-list">还没有记录。开始一次实验即可保存数据。</p></div></aside>
     </div>
     <section class="analysis-panel panel" aria-labelledby="analysis-title">
-      <div class="section-header"><div><p class="eyebrow">数据分析</p><h2 id="analysis-title">记录统计</h2><p id="analysis-subtitle" class="panel-description">选择一条实验记录查看。</p></div><a id="export-csv" class="button secondary" hidden>导出 CSV <span aria-hidden="true">↓</span></a></div>
+      <div class="section-header"><div><p class="eyebrow">数据分析与余热校正报告</p><h2 id="analysis-title">记录统计</h2><p id="analysis-subtitle" class="panel-description">选择一条实验记录查看。</p></div><a id="export-csv" class="button secondary" hidden>导出完整 CSV <span aria-hidden="true">↓</span></a></div>
       <div id="analysis-empty" class="analysis-empty">每次记录会保留采样数据、质量标志和电能积分结果。</div>
       <div id="analysis-content" hidden>
         <div id="saved-dissolution" class="dissolution-saved" hidden>
-          <h3>溶解热结果</h3>
+          <h3>溶解热与余热校正结果</h3>
           <p id="saved-dissolution-sample" class="panel-description"></p>
           <dl id="saved-dissolution-values" class="dissolution-values"></dl>
+          <div id="batch-table-wrap" class="table-scroll" hidden style="margin:14px 0;">
+            <table>
+              <thead><tr><th>批次</th><th>溶质</th><th>单批质量 (g)</th><th>累计质量 (g)</th><th>补偿电功 (J)</th><th>余热扣除 Qw (J)</th><th>净溶解热 (J)</th><th>单批摩尔溶解焓 (kJ/mol)</th><th>累计积分溶解焓 (kJ/mol)</th></tr></thead>
+              <tbody id="batch-table-body"></tbody>
+            </table>
+          </div>
           <p id="saved-dissolution-quality" class="dissolution-warning"></p>
         </div>
-        <div class="summary-grid"><div><span>累计电能</span><strong id="summary-energy">—</strong><small>J</small></div><div><span>记录跨度</span><strong id="summary-duration">—</strong><small>s</small></div><div><span>有效积分时间</span><strong id="summary-integrated">—</strong><small>s</small></div><div><span>缺测时间</span><strong id="summary-missing">—</strong><small>s</small></div><div><span>时间覆盖率</span><strong id="summary-coverage">—</strong><small>%</small></div><div><span>有效 / 总帧数</span><strong id="summary-count">—</strong></div></div>
+        <div class="summary-grid"><div><span>累计总电能</span><strong id="summary-energy">—</strong><small>J</small></div><div><span>记录跨度</span><strong id="summary-duration">—</strong><small>s</small></div><div><span>有效积分时间</span><strong id="summary-integrated">—</strong><small>s</small></div><div><span>缺测时间</span><strong id="summary-missing">—</strong><small>s</small></div><div><span>时间覆盖率</span><strong id="summary-coverage">—</strong><small>%</small></div><div><span>有效 / 总帧数</span><strong id="summary-count">—</strong></div></div>
         <div class="table-scroll"><table><caption class="sr-only">有效帧的测量统计</caption><thead><tr><th scope="col">有效帧统计</th><th scope="col">平均值</th><th scope="col">最小值</th><th scope="col">最大值</th><th scope="col">标准差</th></tr></thead><tbody id="statistics-body"></tbody></table></div>
         <p class="analysis-note">统计基于完整记录；曲线可能抽点显示。均值为样本统计，不等同于按时间加权的平均功率。无效数据不作为正常测量值。</p>
       </div>
     </section>
-    <footer><strong>测量范围说明</strong><p>加热棒电压由电源电压扣除采样压降及已配置的导线压降得到。线损待校准时仍包含外部导线误差。电能用于溶解热计算时还需考虑与环境的热交换。加热电源通过实验室开关操作。</p><span>ESP32-S3 + ADS1256 · 本地实验平台</span></footer>
+    <footer><strong>测量范围说明</strong><p>加热棒电压由电源电压扣除采样压降及已配置的导线压降得到。线损待校准时仍包含外部导线误差。电能用于溶解热计算时已支持通过同容积环境 K 值与断电最高余温 ΔTmax 自动扣除加热丝热惯性余热。</p><span>ESP32-S3 + ADS1256 · 物理化学量热实验平台 v0.4.0</span></footer>
   </main>
 </body>
 </html>
