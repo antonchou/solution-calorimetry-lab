@@ -1,0 +1,170 @@
+import csv
+import io
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+
+class DissolutionSample(BaseModel):
+    solute: str = Field(min_length=1, max_length=80)
+    mass_g: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
+    molar_mass_g_mol: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
+
+
+class SessionRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    notes: str = Field(default='', max_length=2000)
+    dissolution: DissolutionSample | None = None
+
+
+class DissolutionAction(BaseModel):
+    action: Literal['arm_heating', 'confirm_peak', 'arm_calibration', 'demo_switch']
+
+
+class CalibrationPoint(BaseModel):
+    probe_c: float = Field(ge=-10, le=100, allow_inf_nan=False)
+    reference_c: float = Field(ge=-10, le=100, allow_inf_nan=False)
+
+
+class MeasurementSettings(BaseModel):
+    wire_resistance_ohms: float = Field(default=0, ge=0, le=10, allow_inf_nan=False)
+    temperature_points: list[CalibrationPoint] = Field(default_factory=list, max_length=50)
+    reference_name: str = Field(default='', max_length=200)
+
+
+def create_app(monitor):
+    @asynccontextmanager
+    async def lifespan(app):
+        monitor.start()
+        yield
+        monitor.close()
+
+    app = FastAPI(title='加热实验监测平台', lifespan=lifespan, docs_url=None, redoc_url=None)
+    static = Path(__file__).parent / 'static'
+
+    @app.middleware('http')
+    async def same_origin(request: Request, call_next):
+        origin = request.headers.get('origin')
+        if request.method in ('POST', 'PUT', 'DELETE', 'PATCH'):
+            if origin and (urlsplit(origin).netloc.lower() != request.headers.get('host', '').lower()
+                           or urlsplit(origin).scheme != request.url.scheme):
+                return JSONResponse({'detail': '不接受跨站写请求'}, status_code=403)
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.get('/api/status')
+    def status():
+        result = monitor.status()
+        try:
+            from serial.tools import list_ports
+            result['ports'] = [{'device': p.device, 'description': p.description} for p in list_ports.comports()]
+        except Exception:
+            pass
+        return result
+
+    @app.put('/api/measurement-settings')
+    def measurement_settings(body: MeasurementSettings):
+        try:
+            return monitor.configure_measurement(body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.get('/api/live')
+    def live():
+        with monitor.lock:
+            return {'status': monitor.status(), 'samples': list(monitor.samples)}
+
+    @app.get('/api/sessions')
+    def sessions():
+        with monitor.lock:
+            return {'sessions': monitor.store.sessions()}
+
+    @app.post('/api/sessions')
+    def begin(body: SessionRequest):
+        if not body.name.strip():
+            raise HTTPException(422, '实验名称不能为空')
+        try:
+            return monitor.begin(body.name.strip(), body.notes,
+                                 body.dissolution.model_dump() if body.dissolution else None)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.post('/api/sessions/stop')
+    def finish():
+        try:
+            return monitor.finish()
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.get('/api/sessions/{sid}')
+    def detail(sid: int):
+        with monitor.lock:
+            result = monitor.store.detail(sid)
+        if result is None:
+            raise HTTPException(404, '记录不存在')
+        return result
+
+    @app.post('/api/sessions/{sid}/dissolution')
+    def dissolution_action(sid: int, body: DissolutionAction):
+        try:
+            return monitor.dissolution_action(sid, body.action)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.get('/api/sessions/{sid}/export.csv')
+    def export(sid: int):
+        with monitor.lock:
+            session = monitor.store.session(sid)
+            if session is None:
+                raise HTTPException(404, '记录不存在')
+            rows = monitor.store.export_rows(sid)
+            dissolution = monitor.store.dissolution(sid)
+        fields = ['session_id', 'received_at', 'stream_id', 'seq', 'sample_ticks_ms',
+                  'elapsed_s', 'window_ms', 'source_voltage_v', 'shunt_voltage_v',
+                  'heater_voltage_v', 'current_a', 'power_w', 'energy_j', 'energy_wh',
+                  'device_heater_voltage_v', 'device_power_w', 'wire_resistance_ohms',
+                  'wire_voltage_v', 'wire_power_w', 'electrical_correction_status',
+                  'current_squared_mean_a2', 'temperature_c', 'temperature_raw_c',
+                  'temperature_calibrated_c', 'temperature_estimate_c',
+                  'temperature_calibration_status', 'temperature_fit_status',
+                  'temperature_new_sample', 'temperature_fit_points',
+                  'temperature_sample_ticks_ms', 'temperature_sensor_id',
+                  'temperature_valid', 'temperature_age_ms',
+                  'integrated_time_s', 'missing_time_s',
+                  'session_energy_j', 'session_integrated_time_s', 'session_missing_time_s',
+                  'valid', 'device_valid', 'quality_flags', 'host_flags', 'sensor_flags',
+                  'interval_continuous', 'dissolution_phase', 'dissolution_compensation_j',
+                  'dissolution_summary_json', 'metadata_json', 'raw_json']
+        output = io.StringIO(newline='')
+        output.write('\ufeff')
+        writer = csv.DictWriter(output, fieldnames=fields, extrasaction='ignore')
+        writer.writeheader()
+        for index, (frame, raw) in enumerate(rows):
+            record = dict(frame, raw_json=raw, metadata_json=session['metadata_json'])
+            if dissolution is not None and index == len(rows) - 1:
+                record['dissolution_summary_json'] = json.dumps(dissolution, ensure_ascii=False)
+            for key in ('quality_flags', 'host_flags', 'sensor_flags'):
+                record[key] = json.dumps(record.get(key, []), ensure_ascii=False)
+            writer.writerow(record)
+        return Response(output.getvalue(), media_type='text/csv; charset=utf-8',
+                        headers={'Content-Disposition': f'attachment; filename="heater-session-{sid}.csv"'})
+
+    @app.get('/')
+    def index():
+        return FileResponse(static / 'index.html')
+
+    @app.get('/guide')
+    def guide():
+        return FileResponse(static / 'dissolution-guide.html')
+
+    app.mount('/static', StaticFiles(directory=static), name='static')
+    return app
