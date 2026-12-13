@@ -323,3 +323,84 @@ def test_next_batch_requires_return_to_baseline_and_blocks_duplicate(apparatus):
     assert r_dup.status_code == 409
     r_dup2 = run.client.post(f'/api/sessions/{run.id}/dissolution', json={'action': 'next_batch', 'mass_g': 1.5})
     assert r_dup2.status_code == 409
+
+
+def test_p01_calibration_boundary_picks_nearest_pre_sample_without_overwrite(apparatus):
+    run = apparatus
+    run.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+    run.action('arm_calibration')
+    # Pre-power-on frame: sample at +0.1s -> 57.1s (distance 0.4s from 57.5s)
+    t_off = run.index * 1000
+    run.monitor.ingest(json.dumps(dict(
+        seq=run.index, sample_ticks_ms=t_off, ticks_ms=t_off, source_voltage_v=5.0,
+        heater_voltage_v=5.0, shunt_voltage_v=0.0, current_a=0.0,
+        current_squared_mean_a2=0.0, power_w=0.0, valid=True,
+        temperature_c=25.0, temperature_valid=True, temperature_age_ms=0,
+        temperature_sample_ticks_ms=t_off + 100, temperature_sensor_id='probe-a')))
+    run.index += 1
+    # First power-on frame: sample at +0.1s -> 58.1s (distance 0.6s from 57.5s)
+    t_on = run.index * 1000
+    current = 4.8 / 5.0
+    run.monitor.ingest(json.dumps(dict(
+        seq=run.index, sample_ticks_ms=t_on, ticks_ms=t_on, source_voltage_v=5 + current * 0.1,
+        heater_voltage_v=5.0, shunt_voltage_v=current * 0.1, current_a=current,
+        current_squared_mean_a2=current ** 2, power_w=4.8, valid=True,
+        temperature_c=25.0625, temperature_valid=True, temperature_age_ms=0,
+        temperature_sample_ticks_ms=t_on + 100, temperature_sensor_id='probe-a')))
+    run.index += 1
+    for i in range(1, 65):
+        run.send(4.8, 25.0 + 4.8 * i / 250)
+    peak = 25.0 + 4.8 * 65 / 250
+    run.send(0, peak)
+    for value in [peak] * 6 + [peak - 0.01 * k for k in range(1, 5)]:
+        run.send(0, value)
+    live = run.live()
+    assert live['phase'] == 'complete'
+    assert live['result']['cal_base_temp_c'] == pytest.approx(25.0)
+    assert live['result']['k_j_per_k'] == pytest.approx(250.0)
+
+
+def test_p02_compensation_temperature_gap_blocks_quantitative_result(apparatus):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    run.send(4.8, 24.0)
+    # 37 consecutive invalid temperature frames out of 40
+    for _ in range(37):
+        t = run.index * 1000
+        current = 4.8 / 5.0
+        run.monitor.ingest(json.dumps(dict(
+            seq=run.index, sample_ticks_ms=t, ticks_ms=t, source_voltage_v=5 + current * 0.1,
+            heater_voltage_v=5.0, shunt_voltage_v=current * 0.1, current_a=current,
+            current_squared_mean_a2=current ** 2, power_w=4.8, valid=True,
+            temperature_c=None, temperature_valid=False, temperature_sensor_id='probe-a')))
+        run.index += 1
+    run.send(4.8, 24.9)
+    run.send(4.8, 25.0)
+    run.send(0, 25.0)
+    for value in [25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25]:
+        run.send(0, value)
+    run.calibrate()
+    live = run.live()
+    assert live['phase'] == 'complete'
+    assert 'temperature_gap_during_compensation' in live['result']['quality_flags']
+    assert live['result']['molar_kj_mol'] is None
+    assert live['result']['dissolution_j'] is None
+
+
+def test_p03_isolated_afterheat_spike_pauses_auto_settlement_and_blocks_result(apparatus):
+    run = apparatus
+    run.compensate([25.0625, 25.125, 25.4375, 25.125, 25.125] + [25.0625] * 9)
+    live = run.live()
+    # Must pause auto-settlement in afterheat rather than auto-advancing to peak_ready
+    assert live['phase'] == 'afterheat'
+    assert live['error']
+    assert live['plateau_ready'] is True
+    run.action('confirm_peak')
+    run.calibrate()
+    done = run.live()
+    assert done['phase'] == 'complete'
+    assert 'isolated_peak_spike' in done['result']['quality_flags']
+    assert done['result']['molar_kj_mol'] is None
+    assert done['result']['dissolution_j'] is None

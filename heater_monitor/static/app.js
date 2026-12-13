@@ -55,7 +55,9 @@
     dissolution_drop_unresolved: "没有记录到清楚的溶解降温。",
     afterheat_unresolved: "未测到高于基准的余温，余热和修正值待测。",
     afterheat_near_resolution: "余温不到两个测温步长，结果仅供参考。",
-    nonpositive_corrected_heat: "余热修正大于或等于补偿电能，请核对实验数据。"
+    nonpositive_corrected_heat: "余热修正大于或等于补偿电能，请核对实验数据。",
+    temperature_gap_during_compensation: "补偿加热期间温度严重缺测，未自动输出定量结果。",
+    isolated_peak_spike: "余温阶段检测到孤立温度尖峰，已保留原始读数并暂停自动结算。"
   };
   const dissolutionSteps = {
     baseline: "步骤 1：保持加热关闭，等待溶液温度稳定后锁定基准温度。",
