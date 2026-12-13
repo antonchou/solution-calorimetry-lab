@@ -16,6 +16,7 @@ class DissolutionSample(BaseModel):
     solute: str = Field(min_length=1, max_length=80)
     mass_g: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
     molar_mass_g_mol: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
+    solvent_volume_ml: float | None = Field(default=None, ge=1.0, le=50000, allow_inf_nan=False)
 
 
 class SessionRequest(BaseModel):
@@ -25,7 +26,18 @@ class SessionRequest(BaseModel):
 
 
 class DissolutionAction(BaseModel):
-    action: Literal['arm_heating', 'confirm_peak', 'arm_calibration', 'demo_switch']
+    action: Literal[
+        'arm_heating',
+        'next_batch',
+        'confirm_peak',
+        'arm_calibration',
+        'confirm_cal_peak',
+        'demo_switch'
+    ]
+    mass_g: float | None = Field(default=None, ge=0.001, le=10000, allow_inf_nan=False)
+    solute: str | None = Field(default=None, max_length=80)
+    molar_mass_g_mol: float | None = Field(default=None, ge=0.001, le=10000, allow_inf_nan=False)
+    expected_batch: int | None = Field(default=None, ge=1, le=1000)
 
 
 class CalibrationPoint(BaseModel):
@@ -64,11 +76,7 @@ def create_app(monitor):
     @app.get('/api/status')
     def status():
         result = monitor.status()
-        try:
-            from serial.tools import list_ports
-            result['ports'] = [{'device': p.device, 'description': p.description} for p in list_ports.comports()]
-        except Exception:
-            pass
+        result['ports'] = monitor.cached_ports()
         return result
 
     @app.put('/api/measurement-settings')
@@ -116,7 +124,7 @@ def create_app(monitor):
     @app.post('/api/sessions/{sid}/dissolution')
     def dissolution_action(sid: int, body: DissolutionAction):
         try:
-            return monitor.dissolution_action(sid, body.action)
+            return monitor.dissolution_action(sid, body.action, body.model_dump(exclude={'action'}, exclude_none=True))
         except ValueError as exc:
             raise HTTPException(409, str(exc))
 
