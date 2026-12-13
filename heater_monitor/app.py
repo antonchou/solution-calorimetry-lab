@@ -16,9 +16,7 @@ class DissolutionSample(BaseModel):
     solute: str = Field(min_length=1, max_length=80)
     mass_g: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
     molar_mass_g_mol: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
-    solvent_volume_ml: float = Field(default=200.0, ge=1.0, le=50000, allow_inf_nan=False)
-    fixed_k_j_per_k: float | None = Field(default=None, gt=0, le=1000000, allow_inf_nan=False)
-    confirm_cross_volume: bool = False
+    solvent_volume_ml: float | None = Field(default=None, ge=1.0, le=50000, allow_inf_nan=False)
 
 
 class SessionRequest(BaseModel):
@@ -51,8 +49,6 @@ class MeasurementSettings(BaseModel):
     wire_resistance_ohms: float = Field(default=0, ge=0, le=10, allow_inf_nan=False)
     temperature_points: list[CalibrationPoint] = Field(default_factory=list, max_length=50)
     reference_name: str = Field(default='', max_length=200)
-    environment_k_j_per_k: float | None = Field(default=None, gt=0, le=1000000, allow_inf_nan=False)
-    environment_volume_ml: float = Field(default=200.0, ge=1.0, le=50000, allow_inf_nan=False)
 
 
 def create_app(monitor):

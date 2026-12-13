@@ -46,14 +46,14 @@ def test_linear_energy_fit_uses_fluctuating_power():
 
 
 class Experiment:
-    def __init__(self, monitor, client, fixed_k_j_per_k=None):
+    def __init__(self, monitor, client, solvent_volume_ml=None):
         self.monitor = monitor
         self.client = client
         self.index = 0
         self.send(0, 25)
         dissolution = dict(solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55)
-        if fixed_k_j_per_k is not None:
-            dissolution['fixed_k_j_per_k'] = fixed_k_j_per_k
+        if solvent_volume_ml is not None:
+            dissolution['solvent_volume_ml'] = solvent_volume_ml
         response = client.post('/api/sessions', json=dict(name='KCl', dissolution=dissolution))
         assert response.status_code == 200, response.text
         self.id = response.json()['id']
@@ -201,71 +201,37 @@ def test_multi_batch_addition_and_cumulative_enthalpy(apparatus):
     assert batches[1]['cum_molar_kj_mol'] is not None
 
 
-def test_fixed_k_reuse_and_fresh_calibration_opt_in(tmp_path):
-    monitor = Monitor(mode='manual', db_path=tmp_path / 'test.db')
+
+def test_live_k_updates_during_calibration_and_no_global_persistence(tmp_path):
+    monitor = Monitor(mode='manual', db_path=tmp_path / 'livek.db')
     with TestClient(create_app(monitor)) as client:
-        # 1. Run calibrated experiment and finish() to persist environment_k_j_per_k
-        exp1 = Experiment(monitor, client)
-        exp1.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
-        exp1.calibrate()
-        assert client.post('/api/sessions/stop', json={}).status_code == 200
-        status = client.get('/api/status').json()
-        assert status['settings']['environment_k_j_per_k'] == pytest.approx(250.0)
-
-        # 2. New run with fixed_k_j_per_k completes immediately at peak_ready
-        exp2 = Experiment(monitor, client, fixed_k_j_per_k=250.0)
-        exp2.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
-        live2 = exp2.live()
-        assert live2['phase'] == 'complete'
-        assert live2['result']['k_method'] == 'fixed_environment_k'
-        assert live2['result']['k_j_per_k'] == pytest.approx(250.0)
-        assert client.post('/api/sessions/stop', json={}).status_code == 200
-
-        # 3. New run without fixed_k_j_per_k still requires fresh calibration (not silently overridden)
-        exp3 = Experiment(monitor, client, fixed_k_j_per_k=None)
-        exp3.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
-        assert exp3.live()['phase'] == 'peak_ready'
-
-
-def test_demo_calibration_does_not_overwrite_real_settings(tmp_path):
-    db_path = tmp_path / 'shared.db'
-    monitor_real = Monitor(mode='manual', db_path=db_path)
-    monitor_real.store.save_settings({
-        'wire_resistance_ohms': 0.0, 'temperature_points': [], 'reference_name': '',
-        'temperature_sensor_id': None, 'environment_k_j_per_k': 900.0,
-        'environment_volume_ml': 200.0, 'environment_k_source': 'serial'
-    })
-    monitor_demo = Monitor(mode='demo', db_path=db_path)
-    with TestClient(create_app(monitor_demo)) as client:
-        exp = Experiment(monitor_demo, client)
+        exp = Experiment(monitor, client, solvent_volume_ml=150.0)
         exp.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
-        exp.calibrate()
+        assert exp.live()['solvent_volume_ml'] == pytest.approx(150.0)
+        exp.action('arm_calibration')
+        for i in range(30):
+            exp.send(4.8, 25.3125 + 4.8 * i / 250)
+        mid_live = exp.live()
+        assert mid_live['phase'] == 'calibrating'
+        assert mid_live['cal_live_k_j_per_k'] is not None
+        assert mid_live['cal_live_k_j_per_k'] > 0
+        for i in range(30, 65):
+            exp.send(4.8, 25.3125 + 4.8 * i / 250)
+        peak = 25.3125 + 4.8 * 65 / 250
+        exp.send(0, peak)
+        for value in [peak] * 6 + [peak - 0.01 * k for k in range(1, 5)]:
+            exp.send(0, value)
+        done = exp.live()
+        assert done['phase'] == 'complete'
+        assert done['result']['k_j_per_k'] == pytest.approx(250.0)
         assert client.post('/api/sessions/stop', json={}).status_code == 200
-        assert client.get('/api/status').json()['settings']['environment_k_j_per_k'] == pytest.approx(900.0)
+        # No global K persistence: each experiment measures its own environment K
+        settings = client.get('/api/status').json()['settings']
+        assert 'environment_k_j_per_k' not in settings
 
-
-def test_cross_volume_fixed_k_requires_confirmation(tmp_path):
-    monitor = Monitor(mode='manual', db_path=tmp_path / 'vol.db')
-    monitor.store.save_settings({
-        'wire_resistance_ohms': 0.0, 'temperature_points': [], 'reference_name': '',
-        'temperature_sensor_id': None, 'environment_k_j_per_k': 250.0,
-        'environment_volume_ml': 200.0, 'environment_k_source': 'serial'
-    })
-    monitor.settings = monitor.store.settings()
-    with TestClient(create_app(monitor)) as client:
-        exp = Experiment(monitor, client)
-        client.post('/api/sessions/stop', json={})
-        r_bad = client.post('/api/sessions', json=dict(
-            name='500mL', dissolution=dict(
-                solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55,
-                solvent_volume_ml=500.0, fixed_k_j_per_k=250.0)))
-        assert r_bad.status_code == 409
-        r_ok = client.post('/api/sessions', json=dict(
-            name='500mL', dissolution=dict(
-                solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55,
-                solvent_volume_ml=500.0, fixed_k_j_per_k=250.0, confirm_cross_volume=True)))
-        assert r_ok.status_code == 200
-
+        # Leaving solvent_volume_ml blank stores None instead of forcing 200 mL
+        exp2 = Experiment(monitor, client, solvent_volume_ml=None)
+        assert exp2.live()['solvent_volume_ml'] is None
 
 def test_calibration_start_temp_ignores_stale_arm_temp_on_repeated_reading(apparatus):
     run = apparatus

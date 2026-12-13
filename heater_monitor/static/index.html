@@ -15,7 +15,7 @@
   </header>
   <main>
     <section class="intro">
-      <div><p class="eyebrow">物理化学量热工作台 / 电补偿法溶解热测定</p><h1>看见每一刻的能量与余热变化</h1><p class="subtitle">实时采集 · 连续多批加样 · 余热峰值追踪 · 环境 K 值标定</p></div>
+      <div><p class="eyebrow">物理化学量热工作台 / 电补偿法溶解热测定</p><h1>看见每一刻的能量与余热变化</h1><p class="subtitle">实时采集 · 连续多批加样 · 余热峰值追踪 · 逐次实验实时测算环境 K 值</p></div>
       <div class="device-meta"><span>最近一帧</span><strong id="last-update">—</strong><small id="frame-meta">等待 ESP32 数据</small></div>
     </section>
     <div id="notice" class="notice" role="status" hidden></div>
@@ -30,7 +30,7 @@
       <article class="metric"><span class="metric-label">设备原始累计电能</span><div><strong id="value-device-energy">—</strong><span class="unit">J</span></div><small>固件累计，含外部导线损耗</small></article>
     </section>
     <details class="measurement-panel panel">
-      <summary>测量校准、导线电阻与环境 K 值设定</summary>
+      <summary>测量校准与导线电阻设定</summary>
       <p id="calibration-status" class="calibration-message">等待校准状态</p>
       <p id="calibration-window" class="calibration-message">等待温度采样</p>
       <form id="measurement-form" class="measurement-form">
@@ -42,19 +42,12 @@
           <input id="reference-name" maxlength="200" placeholder="仪器型号或编号">
           <small>将参考探头与 DS18B20 放在同一充分搅拌的恒温液体中。</small>
         </label>
-        <label>已标定环境体系热容 K / (J·K⁻¹)（选填，留空则每次实验现场标定）
-          <input id="environment-k" type="number" min="1" max="100000" step="any" placeholder="例如：980.5">
-          <small>完成一次标定后自动记录于此；固定溶剂容积下可直接复用此 K 值。</small>
-        </label>
-        <label>默认溶剂容积 / mL
-          <input id="environment-volume" type="number" min="1" max="50000" step="any" value="200">
-          <small>默认 200 mL 蒸馏水，与实验装液量保持一致。</small>
-        </label>
+
         <label class="calibration-points">温度校准点，每行填写“探头原始均值, 参考温度”
           <textarea id="temperature-points" rows="4" placeholder="在至少两个不同恒温点采集后填写；留空使用原始温标"></textarea>
           <small>建议采集覆盖实验温区的 3 至 5 个点，每点稳定后取均值。校准与拟合估计均保留原始读数。</small>
         </label>
-        <button id="save-measurement" type="submit" class="button primary">保存校准与环境参数</button>
+        <button id="save-measurement" type="submit" class="button primary">保存校准参数</button>
         <p id="measurement-result" class="calibration-message" role="status"></p>
       </form>
     </details>
@@ -62,7 +55,7 @@
       <div class="section-header">
         <div>
           <h2 id="dissolution-title">溶解热实验（支持单次或同杯连续多批加样）</h2>
-          <p class="panel-description">固定溶液容积，测出断电后余温全部释放的最高温升，标定环境 K 值并消除余热系统误差。</p>
+          <p class="panel-description">每次实验均由实验者填写溶液体系信息，现场实时测算该环境下的 K 值并自动扣除余热系统误差。</p>
         </div>
         <div class="mode-switcher" role="tablist" aria-label="实验模式">
           <button type="button" id="tab-dissolution" class="selected" role="tab" aria-selected="true">溶解热向导</button>
@@ -86,13 +79,7 @@
           <label>溶质名称<input id="dissolution-solute" maxlength="80" value="硝酸钾" required></label>
           <label>第 1 份加入质量（g）<input id="dissolution-mass" type="number" min="0.001" max="10000" step="any" value="2.5" required></label>
           <label>摩尔质量（g/mol）<input id="dissolution-molar-mass" type="number" min="0.001" max="10000" step="any" value="101.10" required></label>
-          <label>溶剂容积（mL）<input id="dissolution-volume" type="number" min="1" max="50000" step="any" value="200" required></label>
-          <label>环境 K 值模式
-            <select id="dissolution-k-mode">
-              <option value="calibrate">本次实验现场标定 K（推荐）</option>
-              <option value="fixed">使用已标定的固定环境 K 值</option>
-            </select>
-          </label>
+          <label>溶剂容积（mL，选填）<input id="dissolution-volume" type="number" min="1" max="50000" step="any" placeholder="按实际装液量填写，如 200"></label>
           <button id="dissolution-start" class="button primary" type="submit">开始溶解热实验</button>
         </form>
 
@@ -168,7 +155,7 @@
         <p class="analysis-note">统计基于完整记录；曲线可能抽点显示。均值为样本统计，不等同于按时间加权的平均功率。无效数据不作为正常测量值。</p>
       </div>
     </section>
-    <footer><strong>测量范围说明</strong><p>加热棒电压由电源电压扣除采样压降及已配置的导线压降得到。线损待校准时仍包含外部导线误差。电能用于溶解热计算时已支持通过同容积环境 K 值与断电最高余温 ΔTmax 自动扣除加热丝热惯性余热。</p><span>ESP32-S3 + ADS1256 · 物理化学量热实验平台 v0.4.0</span></footer>
+    <footer><strong>测量范围说明</strong><p>加热棒电压由电源电压扣除采样压降及已配置的导线压降得到。线损待校准时仍包含外部导线误差。每次溶解热实验均独立现场测算当前环境 K 值，并结合断电最高余温 ΔTmax 自动扣除加热丝热惯性余热。</p><span>ESP32-S3 + ADS1256 · 物理化学量热实验平台 v0.4.0</span></footer>
   </main>
 </body>
 </html>

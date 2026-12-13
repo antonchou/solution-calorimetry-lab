@@ -86,14 +86,14 @@
   function renderDissolutionValues(id, run, latestTemperature = null) {
     const result = run.result || {};
     const fit = run.fit || {};
-    const kVal = result.k_j_per_k ?? run.fixed_k_j_per_k ?? fit.k_j_per_k;
+    const kVal = result.k_j_per_k ?? run.cal_live_k_j_per_k ?? fit.k_j_per_k;
     const values = [
       ["基准温度 T_base", run.baseline_c, 3, "℃"],
       ["最低温度 T_min", run.minimum_c, 3, "℃"],
       ["断电最高余温 T_peak", run.peak_c, 3, "℃"],
       ["余温温升 ΔT_max", run.overshoot_c, 3, "℃"],
       ["当前批补偿电功", run.compensation_j, 2, "J"],
-      [result.k_j_per_k ? "环境常量 K" : "K 估计值", kVal, 1, "J/K"],
+      [result.k_j_per_k ? "本轮环境 K 值" : "实时 K 估计", kVal, 1, "J/K"],
       ["余热扣除 Q_w", result.afterheat_j, 2, "J"],
       ["当量时间 t_w", result.equivalent_time_tw_s, 1, "s"],
       ["净溶解热 Q_true", result.dissolution_j, 2, "J"],
@@ -139,7 +139,7 @@
     const actionMap = {
       baseline: ["arm_heating", "锁定基准温度，准备加样", run.baseline_ready],
       afterheat: ["confirm_peak", "确认余温已达最高点", run.plateau_ready],
-      peak_ready: ["arm_calibration", run.fixed_k_j_per_k ? "直接按固定环境 K 值计算结果" : "溶质已全溶，准备环境 K 标定", run.measured_power_w === 0],
+      peak_ready: ["arm_calibration", "溶质已全溶，准备本轮环境 K 标定", run.measured_power_w === 0],
       calibrating_afterheat: ["confirm_cal_peak", "确认标定余热结束并结算 K", run.cal_plateau_ready]
     };
     const action = actionMap[phase];
@@ -167,7 +167,8 @@
     const result = run.result;
     if (!result) return "";
     const notes = (result.quality_flags || []).map(flag => dissolutionWarnings[flag]).filter(Boolean);
-    notes.push(`当前容积 ${run.solvent_volume_ml || 200} mL 下，每 1 格测温步长对应 ${number(result.energy_per_temperature_step_j, 1)} J。`);
+    const volNote = run.solvent_volume_ml ? `当前容积 ${run.solvent_volume_ml} mL 下，` : "";
+    notes.push(`${volNote}每 1 格测温步长对应 ${number(result.energy_per_temperature_step_j, 1)} J。`);
     return notes.join(" ");
   }
   function renderStatus() {
@@ -199,16 +200,11 @@
     if (!state.settingsLoaded && status.settings) {
       $("wire-resistance").value = status.settings.wire_resistance_ohms;
       $("reference-name").value = status.settings.reference_name || "";
-      $("environment-k").value = status.settings.environment_k_j_per_k || "";
-      $("environment-volume").value = status.settings.environment_volume_ml || 200;
-      $("dissolution-volume").value = status.settings.environment_volume_ml || 200;
-
       $("temperature-points").value = (status.settings.temperature_points || []).map(p => `${p.probe_c}, ${p.reference_c}`).join("\n");
       state.settingsLoaded = true;
     }
     const calibration = status.temperature_calibration;
-    const envK = status.settings?.environment_k_j_per_k;
-    text("calibration-status", `${calibration ? `温度已 ${calibration.point_count} 点校准 (RMS ${number(calibration.fit_rmse_c, 4)} °C)` : "温度使用探头原始温标"} · ${envK ? `已记录环境热容 K = ${number(envK, 1)} J/K (${status.settings.environment_volume_ml || 200} mL)` : "环境 K 值待实验标定"}`);
+    text("calibration-status", calibration ? `温度已 ${calibration.point_count} 点校准 (RMS ${number(calibration.fit_rmse_c, 4)} °C)` : "温度使用探头原始温标 · 每次实验现场测算环境 K 值");
     text("calibration-window", temperatureFresh ? `最近 ${frame.temperature_window_count || 0} 次独立读数 · 原始均值 ${number(frame.temperature_window_mean_c, 5)} °C · 极差 ${number(frame.temperature_window_range_c, 4)} °C` : "等待新鲜温度数据后显示校准用均值");
     $("save-measurement").disabled = Boolean(active) || state.busy;
     text("value-device-energy", number(frame?.energy_j, 2));
@@ -587,15 +583,12 @@
         if (parts.length !== 2 || parts.some(v => !Number.isFinite(Number(v)))) throw new Error("每行需要两个数值，依次为探头原始均值和参考温度。");
         return {probe_c: Number(parts[0]), reference_c: Number(parts[1])};
       });
-      const envKRaw = $("environment-k").value.trim();
       await api("/api/measurement-settings", {method: "PUT", body: JSON.stringify({
         wire_resistance_ohms: Number($("wire-resistance").value),
         reference_name: $("reference-name").value.trim(),
-        environment_k_j_per_k: envKRaw ? Number(envKRaw) : null,
-        environment_volume_ml: Number($("environment-volume").value || 200),
         temperature_points
       })});
-      text("measurement-result", "校准与环境参数已保存，将应用到后续采样和新实验。");
+      text("measurement-result", "校准参数已保存，将应用到后续采样和新实验。");
       state.status = await api("/api/status");
       state.settingsLoaded = false;
     } catch (error) { text("measurement-result", `保存失败：${error.message}`); }
@@ -625,30 +618,14 @@
       const name = $("dissolution-name").value.trim();
       const solute = $("dissolution-solute").value.trim();
       if (!name || !solute) throw new Error("请填写实验名称和溶质。");
-      const useFixedK = $("dissolution-k-mode").value === "fixed";
-      const envK = Number($("environment-k").value || state.status?.settings?.environment_k_j_per_k || 0);
-      const volumeMl = Number($("dissolution-volume").value || 200);
-      const envVolMl = Number(state.status?.settings?.environment_volume_ml || $("environment-volume").value || 200);
-      let confirmCrossVolume = false;
-      if (useFixedK) {
-        if (!Number.isFinite(envK) || envK <= 0) {
-          throw new Error("您选择了固定环境 K 值模式，请先在上方“测量校准与环境 K 值设定”中填写或完成一次标定。");
-        }
-        if (Math.abs(volumeMl - envVolMl) > 0.5) {
-          if (!window.confirm(`当前溶剂容积 (${volumeMl} mL) 与已标定 K 的容积 (${envVolMl} mL) 不一致，确定要跨容积复用吗？`)) {
-            return;
-          }
-          confirmCrossVolume = true;
-        }
-      }
+      const volRaw = $("dissolution-volume").value.trim();
+      const volumeMl = volRaw ? Number(volRaw) : null;
       const session = await api("/api/sessions", {method: "POST", body: JSON.stringify({
         name, dissolution: {
           solute,
           mass_g: Number($("dissolution-mass").value),
           molar_mass_g_mol: Number($("dissolution-molar-mass").value),
-          solvent_volume_ml: volumeMl,
-          fixed_k_j_per_k: useFixedK ? envK : null,
-          confirm_cross_volume: confirmCrossVolume
+          solvent_volume_ml: volumeMl
         }
       })});
       state.status = await api("/api/status");

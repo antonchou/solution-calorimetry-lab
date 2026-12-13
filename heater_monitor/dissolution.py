@@ -121,8 +121,7 @@ class DissolutionRun:
         self.maximum_gap = maximum_gap
         self.ticks_period = ticks_period
         self.temperature_step = temperature_step
-        self.fixed_k = sample.get('fixed_k_j_per_k')
-        self.solvent_volume_ml = sample.get('solvent_volume_ml', 200.0)
+        self.solvent_volume_ml = sample.get('solvent_volume_ml')
         self.batches = [dict(
             batch_index=1,
             solute=sample['solute'],
@@ -252,10 +251,6 @@ class DissolutionRun:
             self.finish_calibration(elapsed)
 
         elif action == 'arm_calibration' and self.phase == 'peak_ready':
-            if self.fixed_k and self.fixed_k > 0:
-                # Directly finalize using pre-calibrated environment K
-                self.finish_with_k(float(self.fixed_k), method='fixed_environment_k')
-                return
             if self.last_power != 0 or self.last_t is None or elapsed - self.last_t[0] > 3:
                 raise ValueError('请先关闭加热，确认温度探头有新读数，再准备标定。')
             self.calibration = HeatingPulse()
@@ -340,10 +335,7 @@ class DissolutionRun:
         self.peak_method = method
         if elapsed is not None:
             self._record_event(self.peak_time or elapsed, 'peak', f'余温峰值 {self.peak:.3f}℃', self.peak)
-        if self.fixed_k and self.fixed_k > 0:
-            self.finish_with_k(float(self.fixed_k), method='fixed_environment_k')
-        else:
-            self.phase = 'peak_ready'
+        self.phase = 'peak_ready'
 
     def sample_temperature(self, frame, elapsed):
         if not frame.get('temperature_new_sample') or not frame.get('temperature_valid'):
@@ -627,6 +619,8 @@ class DissolutionRun:
                         self.cal_base_temp = base_temp
                         self.cal_base_time = base_ts
                         self.cal_base_age_s = base_age
+                if point is not None and (self.cal_peak_temp is None or point[1] > self.cal_peak_temp):
+                    self.cal_peak_temp, self.cal_peak_time = point[1], point[0]
                 if power and not self.calibration_gap:
                     self.cal_power_samples += 1
                     self.settle_calibration(elapsed, point)
@@ -655,13 +649,24 @@ class DissolutionRun:
                 return
             self.observe_cal_afterheat(point)
 
+    def live_k(self):
+        if self.result and self.result.get('k_j_per_k'):
+            return self.result['k_j_per_k']
+        if self.cal_base_temp is not None and self.cal_peak_temp is not None and self.calibration.energy > 0:
+            dt = self.cal_peak_temp - self.cal_base_temp
+            if dt > 0:
+                return self.calibration.energy / dt
+        if self.fit and self.fit.get('k_j_per_k'):
+            return self.fit['k_j_per_k']
+        return None
+
     def snapshot(self):
         cur_batch = self.batches[-1]
         return dict(
             phase=self.phase,
             sample=self.sample,
             solvent_volume_ml=self.solvent_volume_ml,
-            fixed_k_j_per_k=self.fixed_k,
+            cal_live_k_j_per_k=self.live_k(),
             batches=self.batches,
             current_batch=cur_batch,
             events=self.events,
