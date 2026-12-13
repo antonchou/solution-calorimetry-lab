@@ -58,15 +58,15 @@ class Experiment:
         assert response.status_code == 200, response.text
         self.id = response.json()['id']
 
-    def send(self, power, temperature, sensor='probe-a'):
+    def send(self, power, temperature, sensor='probe-a', *, delay_ms=0):
         t = self.index * 1000
         current = power / 5
         self.monitor.ingest(json.dumps(dict(
             seq=self.index, sample_ticks_ms=t, ticks_ms=t, source_voltage_v=5 + current * 0.1,
             heater_voltage_v=5, shunt_voltage_v=current * 0.1, current_a=current,
             current_squared_mean_a2=current ** 2, power_w=power, valid=True,
-            temperature_c=temperature, temperature_valid=True, temperature_age_ms=0,
-            temperature_sample_ticks_ms=t, temperature_sensor_id=sensor)))
+            temperature_c=temperature, temperature_valid=temperature is not None, temperature_age_ms=delay_ms,
+            temperature_sample_ticks_ms=t - delay_ms, temperature_sensor_id=sensor)))
         self.index += 1
 
     def action(self, action, **extra):
@@ -198,6 +198,7 @@ def test_multi_batch_addition_and_cumulative_enthalpy(apparatus):
     assert batches[1]['afterheat_j'] == pytest.approx(0.0)
     total_comp = batches[0]['compensation_j'] + batches[1]['compensation_j']
     assert live['result']['dissolution_j'] == pytest.approx(total_comp - 46.875)
+    assert live['result']['switch_energy_bound_j'] == pytest.approx(4.8)
     assert batches[1]['cum_molar_kj_mol'] is not None
 
 
@@ -404,3 +405,102 @@ def test_p03_isolated_afterheat_spike_pauses_auto_settlement_and_blocks_result(a
     assert 'isolated_peak_spike' in done['result']['quality_flags']
     assert done['result']['molar_kj_mol'] is None
     assert done['result']['dissolution_j'] is None
+
+
+NORMAL_TAIL = [25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25]
+
+
+def test_delayed_pre_on_sample_updates_calibration_origin_and_event(apparatus):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    run.send(4.8, 25.0, delay_ms=900)
+    run.send(4.8, 25.0625, delay_ms=1550)
+    run.send(4.8, 25.125, delay_ms=1800)
+    live = run.live()
+    assert live['cal_base_temp_c'] == pytest.approx(25.0625)
+    assert live['cal_base_age_s'] == pytest.approx(0.05)
+    assert live['events'][-1]['kind'] == 'cal_on'
+    assert live['events'][-1]['temp_c'] == pytest.approx(25.0625)
+    for i in range(3, 65):
+        run.send(4.8, 25.0625 + 4.8 * i / 250)
+    peak = 25.0625 + 4.8 * 65 / 250
+    for value in [peak] * 7 + [peak - 0.01] * 4:
+        run.send(0, value)
+    assert run.live()['result']['k_j_per_k'] == pytest.approx(250)
+
+
+@pytest.mark.parametrize('spike_at', [20, 65, 69])
+def test_only_valid_post_off_peak_can_settle_calibration(apparatus, spike_at):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    for i in range(65):
+        run.send(4.8, 30 if i == spike_at else 25 + 4.8 * i / 250)
+    peak = 25 + 4.8 * 65 / 250
+    for i, value in enumerate([peak] * 7 + [peak - 0.01] * 6, start=65):
+        run.send(0, 30 if i == spike_at else value)
+    live = run.live()
+    if spike_at >= 65:
+        assert live['phase'] == 'peak_ready'
+        assert '尖峰' in live['error']
+        assert live['result'] is None
+        assert live['cal_live_k_j_per_k'] is None
+        assert run.client.post(f'/api/sessions/{run.id}/dissolution',
+                               json={'action': 'confirm_cal_peak'}).status_code == 409
+        run.calibrate()
+        live = run.live()
+    assert live['phase'] == 'complete'
+    assert live['result']['k_j_per_k'] == pytest.approx(250)
+    assert live['cal_peak_temp_c'] == pytest.approx(live['result']['cal_base_temp_c'] + 1.248)
+
+
+def test_first_afterheat_point_can_be_an_isolated_peak(apparatus):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    for i in range(40):
+        run.send(4.8, 24 + i / 39)
+    run.send(0, 25.5)
+    for _ in range(14):
+        run.send(0, 25.0625)
+    assert run.live()['phase'] == 'afterheat'
+    assert run.live()['plateau_ready']
+    run.action('confirm_peak')
+    run.calibrate()
+    result = run.live()['result']
+    assert 'isolated_peak_spike' in result['quality_flags']
+    assert result['afterheat_j'] is None
+    assert result['dissolution_j'] is None
+    assert run.client.post('/api/sessions/stop', json={}).status_code == 200
+    response = run.client.get(f'/api/sessions/{run.id}/export.csv')
+    rows = list(csv.DictReader(io.StringIO(response.content.decode('utf-8-sig'))))
+    assert json.loads(rows[-1]['dissolution_summary_json'])['result'] == result
+    assert any(json.loads(row['raw_json'])['temperature_c'] == 25.5 for row in rows)
+
+
+@pytest.mark.parametrize('temperatures, valid', [
+    ([None, None, None, 25], False),
+    ([24.5, None, None, None, 25], False),
+    ([24.5, None, None, 25], True),
+    ([24.5] * 10 + [None] * 6 + [25], True),
+    ([24.5] * 10 + [None] * 7 + [25], False),
+])
+def test_compensation_coverage_counts_only_heating_frames(apparatus, temperatures, valid):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    run.send(0, 24.5)
+    for value in temperatures:
+        run.send(4.8, value)
+    run.send(0, 25)
+    for value in [25.0625] * 5 + [25] * 4:
+        run.send(0, value)
+    run.calibrate()
+    live = run.live()
+    result = live['result']
+    assert ('temperature_gap_during_compensation' not in result['quality_flags']) == valid
+    assert (result['molar_kj_mol'] is not None) == valid
+    assert live['batches'][0]['temp_total_frames'] == len(temperatures)

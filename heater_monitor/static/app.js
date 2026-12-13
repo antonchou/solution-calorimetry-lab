@@ -57,7 +57,7 @@
     afterheat_near_resolution: "余温不到两个测温步长，结果仅供参考。",
     nonpositive_corrected_heat: "余热修正大于或等于补偿电能，请核对实验数据。",
     temperature_gap_during_compensation: "补偿加热期间温度严重缺测，未自动输出定量结果。",
-    isolated_peak_spike: "余温阶段检测到孤立温度尖峰，已保留原始读数并暂停自动结算。"
+    isolated_peak_spike: "余温阶段出现孤立尖峰，已保留原始读数，余热和修正结果留空。"
   };
   const dissolutionSteps = {
     baseline: "步骤 1：保持加热关闭，等待溶液温度稳定后锁定基准温度。",
@@ -65,10 +65,10 @@
     heating: "步骤 2：补偿加热中。等温度回升至基准虚线时，可断电测余温（或点击下方按钮连续投入下一份）。",
     afterheat: "步骤 3：已检测到断电！保持搅拌，等待加热丝余热完全释放至最高温度不再升高。",
     peak_ready: "步骤 4：余温峰值已锁定！确认溶质完全溶解后，点击准备环境 K 值标定。",
-    await_calibration: "步骤 4：请开启额定功率加热，对固定容积溶液加热一段明确时间后断电。",
+    await_calibration: "步骤 4：请开启额定功率加热，用本轮同一杯溶液标定 K。",
     calibrating: "步骤 4：正在对溶液稳定加热（累计电功 Q_cal），达到目标温升后请关掉加热电源。",
     calibrating_afterheat: "步骤 4：标定已断电！等待余热全部释放至温度不再升高，系统将自动结算环境 K 值。",
-    complete: "步骤 5：全部计算已完成！已按环境 K 值消除余热误差，可保存记录。",
+    complete: "步骤 5：已按本轮 K 值扣除估算余热，请核对结果并保存记录。",
     failed: "本次实验数据中断或异常，可以结束并保存记录。"
   };
   function updateStepper(phase) {
@@ -87,14 +87,13 @@
   }
   function renderDissolutionValues(id, run, latestTemperature = null) {
     const result = run.result || {};
-    const fit = run.fit || {};
-    const kVal = result.k_j_per_k ?? run.cal_live_k_j_per_k ?? fit.k_j_per_k;
+    const kVal = result.k_j_per_k ?? ("cal_live_k_j_per_k" in run ? run.cal_live_k_j_per_k : run.fit?.k_j_per_k);
     const values = [
       ["基准温度 T_base", run.baseline_c, 3, "℃"],
       ["最低温度 T_min", run.minimum_c, 3, "℃"],
       ["断电最高余温 T_peak", run.peak_c, 3, "℃"],
       ["余温温升 ΔT_max", run.overshoot_c, 3, "℃"],
-      ["当前批补偿电功", run.compensation_j, 2, "J"],
+      [result.compensation_j != null ? "总补偿电功" : "当前批补偿电功", result.compensation_j ?? run.compensation_j, 2, "J"],
       [result.k_j_per_k ? "本轮环境 K 值" : "实时 K 估计", kVal, 1, "J/K"],
       ["余热扣除 Q_w", result.afterheat_j, 2, "J"],
       ["当量时间 t_w", result.equivalent_time_tw_s, 1, "s"],
@@ -121,7 +120,10 @@
     if (!run) return;
     const phase = run.phase;
     updateStepper(phase);
-    text("dissolution-step", dissolutionSteps[phase] || "");
+    const withheld = phase === "complete" && run.result?.dissolution_j == null;
+    text("dissolution-step", withheld
+      ? "步骤 5：本轮数据未通过质量检查，未给出总净溶解热和摩尔溶解焓。可保存记录并查看原因。"
+      : dissolutionSteps[phase] || "");
     const curTemp = connected && status.latest?.temperature_valid
       ? (status.latest.temperature_calibrated_c ?? status.latest.temperature_raw_c) : null;
     renderDissolutionValues("dissolution-live-values", run, curTemp);
@@ -134,7 +136,7 @@
     const calTotalDt = run.result?.cal_total_dt_c ?? run.cal_total_dt_c;
     const calInfo = calTotalJ
       ? `标定累计电能 ${number(calTotalJ, 2)} J · 平衡总温升 ${number(calTotalDt, 3)} ℃`
-      : (run.fit ? `动态拟合 ${run.fit.points} 点 · 升温 ${number(run.fit.span_c, 3)} ℃ · R² ${number(run.fit.r2, 3)}` : "");
+      : (run.fit && ["calibrating", "calibrating_afterheat"].includes(phase) ? `动态拟合 ${run.fit.points} 点 · 升温 ${number(run.fit.span_c, 3)} ℃ · R² ${number(run.fit.r2, 3)}` : "");
     text("dissolution-fit", calInfo);
     text("dissolution-quality", run.error || dissolutionQuality(run));
     const next = $("dissolution-next");

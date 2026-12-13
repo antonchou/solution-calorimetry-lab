@@ -1,17 +1,24 @@
 # 溶解热实验 · Solution Calorimetry Lab
 
-树莓派接收 ESP32-S3 上报的电压、电流和温度，网页记录补偿加热、断电余温和同杯热容标定过程，按单次吸热溶解流程估算摩尔溶解焓。
+树莓派接收 ESP32-S3 上报的电压、电流和温度，网页记录补偿加热、断电余温和同杯热容标定过程，支持单次和同杯连续多批加样，逐批估算摩尔溶解焓。
 
 **协作起点为 [baseline-v0.3.0](https://github.com/antonchou/solution-calorimetry-lab/tree/baseline-v0.3.0)。** 该标签保留原发布包的 23 个文件。各组从最新 `main` 建分支，用标签做对照。当前版本已通过软件测试，装置精度和实测流程仍待验证。
 
 [基线与待验证问题](docs/baseline.md) · [协作流程](CONTRIBUTING.md) · [平台操作手册](docs/operation.md) · [历史验收记录](VALIDATION.md)
+
+## v0.4.0 计算与复核
+
+- 溶剂容积可选填。每轮都用同一杯溶液重新测定热容 K。以标定电能除以从通电起温到断电后峰值的温升，得到本轮 K。
+- 连续多批加样时，第一批扣除一次余热，后续各批保留本批补偿电功。累计净溶解热等于总补偿电功减去一次余热。
+- 补偿期间按批检查温度覆盖率和连续缺测时间。余温尖峰会暂停自动结算，标定余热出现尖峰需重新标定。详见[操作与质量判据](heater_monitor/static/dissolution-guide.html)。
+- CSV 末行的 `dissolution_summary_json` 保存本轮结果、逐批明细和质量标志。实测精度仍需用独立仪器核对。
 
 ## 先跑演示
 
 在 Linux、树莓派或 WSL 中使用 Python 3.13。演示无需连接设备。
 
 ```bash
-git clone https://github.com/antonchou/solution-calorimetry-lab.git
+git clone --branch feat/v0.4.0-adapt https://github.com/bwbmmk/solution-calorimetry-lab.git
 cd solution-calorimetry-lab
 python3 -m venv .venv
 source .venv/bin/activate
