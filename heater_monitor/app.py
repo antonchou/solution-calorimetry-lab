@@ -18,6 +18,7 @@ class DissolutionSample(BaseModel):
     molar_mass_g_mol: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
     solvent_volume_ml: float = Field(default=200.0, ge=1.0, le=50000, allow_inf_nan=False)
     fixed_k_j_per_k: float | None = Field(default=None, gt=0, le=1000000, allow_inf_nan=False)
+    confirm_cross_volume: bool = False
 
 
 class SessionRequest(BaseModel):
@@ -38,6 +39,7 @@ class DissolutionAction(BaseModel):
     mass_g: float | None = Field(default=None, ge=0.001, le=10000, allow_inf_nan=False)
     solute: str | None = Field(default=None, max_length=80)
     molar_mass_g_mol: float | None = Field(default=None, ge=0.001, le=10000, allow_inf_nan=False)
+    expected_batch: int | None = Field(default=None, ge=1, le=1000)
 
 
 class CalibrationPoint(BaseModel):

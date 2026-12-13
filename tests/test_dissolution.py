@@ -175,11 +175,12 @@ def test_multi_batch_addition_and_cumulative_enthalpy(apparatus):
     for i in range(20):
         run.send(4.8, 24.5 + 0.5 * i / 19)
     # Batch 1 returns to baseline: trigger next_batch without turning off power
-    run.action('next_batch', mass_g=1.5)
+    assert run.live()['next_batch_ready'] is True
+    run.action('next_batch', mass_g=1.5, expected_batch=1)
     assert run.live()['phase'] == 'heating'
     assert len(run.live()['batches']) == 2
     for i in range(15):
-        run.send(4.8, 24.7 + 0.3 * i / 14)
+        run.send(4.8, 24.6 + 0.4 * i / 14)
     run.send(0, 25)
     for value in [25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25]:
         run.send(0, value)
@@ -192,8 +193,11 @@ def test_multi_batch_addition_and_cumulative_enthalpy(apparatus):
     assert batches[0]['mass_g'] == pytest.approx(2.5)
     assert batches[1]['mass_g'] == pytest.approx(1.5)
     assert batches[1]['cum_mass_g'] == pytest.approx(4.0)
+    # Continuous heating deducts Q_w once (on batch 1); batch 2 starts/ends at steady hot wire
     assert batches[0]['afterheat_j'] == pytest.approx(46.875)
-    assert batches[1]['afterheat_j'] == pytest.approx(46.875)
+    assert batches[1]['afterheat_j'] == pytest.approx(0.0)
+    total_comp = batches[0]['compensation_j'] + batches[1]['compensation_j']
+    assert live['result']['dissolution_j'] == pytest.approx(total_comp - 46.875)
     assert batches[1]['cum_molar_kj_mol'] is not None
 
 
@@ -221,3 +225,135 @@ def test_fixed_k_reuse_and_fresh_calibration_opt_in(tmp_path):
         exp3 = Experiment(monitor, client, fixed_k_j_per_k=None)
         exp3.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
         assert exp3.live()['phase'] == 'peak_ready'
+
+
+def test_demo_calibration_does_not_overwrite_real_settings(tmp_path):
+    db_path = tmp_path / 'shared.db'
+    monitor_real = Monitor(mode='manual', db_path=db_path)
+    monitor_real.store.save_settings({
+        'wire_resistance_ohms': 0.0, 'temperature_points': [], 'reference_name': '',
+        'temperature_sensor_id': None, 'environment_k_j_per_k': 900.0,
+        'environment_volume_ml': 200.0, 'environment_k_source': 'serial'
+    })
+    monitor_demo = Monitor(mode='demo', db_path=db_path)
+    with TestClient(create_app(monitor_demo)) as client:
+        exp = Experiment(monitor_demo, client)
+        exp.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+        exp.calibrate()
+        assert client.post('/api/sessions/stop', json={}).status_code == 200
+        assert client.get('/api/status').json()['settings']['environment_k_j_per_k'] == pytest.approx(900.0)
+
+
+def test_cross_volume_fixed_k_requires_confirmation(tmp_path):
+    monitor = Monitor(mode='manual', db_path=tmp_path / 'vol.db')
+    monitor.store.save_settings({
+        'wire_resistance_ohms': 0.0, 'temperature_points': [], 'reference_name': '',
+        'temperature_sensor_id': None, 'environment_k_j_per_k': 250.0,
+        'environment_volume_ml': 200.0, 'environment_k_source': 'serial'
+    })
+    monitor.settings = monitor.store.settings()
+    with TestClient(create_app(monitor)) as client:
+        exp = Experiment(monitor, client)
+        client.post('/api/sessions/stop', json={})
+        r_bad = client.post('/api/sessions', json=dict(
+            name='500mL', dissolution=dict(
+                solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55,
+                solvent_volume_ml=500.0, fixed_k_j_per_k=250.0)))
+        assert r_bad.status_code == 409
+        r_ok = client.post('/api/sessions', json=dict(
+            name='500mL', dissolution=dict(
+                solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55,
+                solvent_volume_ml=500.0, fixed_k_j_per_k=250.0, confirm_cross_volume=True)))
+        assert r_ok.status_code == 200
+
+
+def test_calibration_start_temp_ignores_stale_arm_temp_on_repeated_reading(apparatus):
+    run = apparatus
+    run.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+    assert run.live()['phase'] == 'peak_ready'
+    run.action('arm_calibration')
+    # Wait 8 seconds while temperature drifts from 25.0 to 24.875
+    for _ in range(8):
+        run.send(0, 24.875)
+    stale_temp_tick = (run.index - 1) * 1000
+    # First power-on frame repeats the previous DS18B20 conversion timestamp (not a new sample)
+    t = run.index * 1000
+    current = 4.8 / 5.0
+    run.monitor.ingest(json.dumps(dict(
+        seq=run.index, sample_ticks_ms=t, ticks_ms=t, source_voltage_v=5 + current * 0.1,
+        heater_voltage_v=5, shunt_voltage_v=current * 0.1, current_a=current,
+        current_squared_mean_a2=current ** 2, power_w=4.8, valid=True,
+        temperature_c=24.875, temperature_valid=True, temperature_age_ms=1000,
+        temperature_sample_ticks_ms=stale_temp_tick, temperature_sensor_id='probe-a')))
+    run.index += 1
+    for i in range(1, 65):
+        run.send(4.8, 24.875 + 4.8 * i / 250)
+    peak = 24.875 + 4.8 * 65 / 250
+    run.send(0, peak)
+    for value in [peak] * 6 + [peak - 0.01 * k for k in range(1, 5)]:
+        run.send(0, value)
+    live = run.live()
+    assert live['phase'] == 'complete'
+    assert live['result']['cal_base_temp_c'] == pytest.approx(24.875)
+    assert live['result']['k_j_per_k'] == pytest.approx(250.0)
+
+
+def test_calibration_rejects_short_single_point_spike(apparatus):
+    run = apparatus
+    run.compensate([25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25])
+    run.action('arm_calibration')
+    run.send(4.8, 25.0)
+    run.send(0, 25.25)
+    for value in [25.25] * 6 + [25.20, 25.15, 25.10, 25.05]:
+        run.send(0, value)
+    live = run.live()
+    assert live['phase'] == 'peak_ready'
+    assert live['error']
+    assert live['result'] is None
+
+
+def test_invalid_batch_blocks_batch_and_cumulative_enthalpy(apparatus):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    # Only 2 seconds of 4.8 W heating (9.6 J < Q_w = 46.875 J -> negative net heat!)
+    run.send(4.8, 24.5)
+    run.send(4.8, 25.0)
+    run.action('next_batch', mass_g=1.5, expected_batch=1)
+    for i in range(25):
+        run.send(4.8, 24.5 + 0.5 * i / 24)
+    run.send(0, 25)
+    for value in [25.0625, 25.125, 25.1875, 25.1875, 25.1875, 25.125, 25.0625, 25]:
+        run.send(0, value)
+    run.calibrate()
+    live = run.live()
+    assert live['phase'] == 'complete'
+    res = live['result']
+    assert res['batches'][0]['valid'] is False
+    assert res['batches'][0]['molar_kj_mol'] is None
+    assert res['batches'][1]['cum_molar_kj_mol'] is None
+    assert res['molar_kj_mol'] is None
+    assert 'nonpositive_corrected_heat' in res['quality_flags']
+
+
+def test_next_batch_requires_return_to_baseline_and_blocks_duplicate(apparatus):
+    run = apparatus
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+    for _ in range(5):
+        run.send(4.8, 24.5)
+    # Still at 24.5 C (not returned to baseline 25.0 C)
+    assert run.live()['next_batch_ready'] is False
+    r1 = run.client.post(f'/api/sessions/{run.id}/dissolution', json={'action': 'next_batch', 'mass_g': 1.5})
+    assert r1.status_code == 409
+    # Return to baseline
+    run.send(4.8, 25.0)
+    assert run.live()['next_batch_ready'] is True
+    run.action('next_batch', mass_g=1.5, expected_batch=1)
+    # Duplicate request on same frame / stale expected_batch must fail
+    r_dup = run.client.post(f'/api/sessions/{run.id}/dissolution', json={'action': 'next_batch', 'mass_g': 1.5, 'expected_batch': 1})
+    assert r_dup.status_code == 409
+    r_dup2 = run.client.post(f'/api/sessions/{run.id}/dissolution', json={'action': 'next_batch', 'mass_g': 1.5})
+    assert r_dup2.status_code == 409

@@ -124,9 +124,14 @@
       ? (status.latest.temperature_calibrated_c ?? status.latest.temperature_raw_c) : null;
     renderDissolutionValues("dissolution-live-values", run, curTemp);
     $("next-batch-box").hidden = phase !== "heating";
-    if (phase === "heating") text("cur-batch-num", String((run.batches || []).length));
-    const calInfo = run.cal_total_j
-      ? `标定累计电能 ${number(run.cal_total_j, 2)} J · 平衡总温升 ${number(run.cal_total_dt_c, 3)} ℃`
+    if (phase === "heating") {
+      text("cur-batch-num", String((run.batches || []).length));
+      $("dissolution-next-batch").disabled = !run.next_batch_ready || state.busy || !connected;
+    }
+    const calTotalJ = run.result?.cal_total_j ?? run.cal_total_j;
+    const calTotalDt = run.result?.cal_total_dt_c ?? run.cal_total_dt_c;
+    const calInfo = calTotalJ
+      ? `标定累计电能 ${number(calTotalJ, 2)} J · 平衡总温升 ${number(calTotalDt, 3)} ℃`
       : (run.fit ? `动态拟合 ${run.fit.points} 点 · 升温 ${number(run.fit.span_c, 3)} ℃ · R² ${number(run.fit.r2, 3)}` : "");
     text("dissolution-fit", calInfo);
     text("dissolution-quality", run.error || dissolutionQuality(run));
@@ -197,9 +202,7 @@
       $("environment-k").value = status.settings.environment_k_j_per_k || "";
       $("environment-volume").value = status.settings.environment_volume_ml || 200;
       $("dissolution-volume").value = status.settings.environment_volume_ml || 200;
-      if (status.settings.environment_k_j_per_k) {
-        $("dissolution-k-mode").value = "fixed";
-      }
+
       $("temperature-points").value = (status.settings.temperature_points || []).map(p => `${p.probe_c}, ${p.reference_c}`).join("\n");
       state.settingsLoaded = true;
     }
@@ -260,7 +263,9 @@
     if (detail?.dissolution) {
       const run = detail.dissolution;
       const sample = run.sample;
-      text("saved-dissolution-sample", `${sample.solute} · 溶剂 ${run.solvent_volume_ml || 200} mL · 共 ${(run.batches || []).length} 批加样 · 摩尔质量 ${number(sample.molar_mass_g_mol, 3)} g/mol`);
+      const volText = run.solvent_volume_ml ? `溶剂 ${run.solvent_volume_ml} mL` : "溶剂容积未记录";
+      const batchText = Array.isArray(run.batches) && run.batches.length ? `共 ${run.batches.length} 批加样` : `单次加样 ${number(sample.mass_g, 3)} g`;
+      text("saved-dissolution-sample", `${sample.solute} · ${volText} · ${batchText} · 摩尔质量 ${number(sample.molar_mass_g_mol, 3)} g/mol`);
       renderDissolutionValues("saved-dissolution-values", run);
       const batches = run.result?.batches || [];
       $("batch-table-wrap").hidden = batches.length === 0;
@@ -433,7 +438,8 @@
 
     // Draw event vertical markers (heat_on, heat_off, peak, cal_on, cal_off, cal_peak)
     if (run && Array.isArray(run.events) && samples.length) {
-      const sessionFrame = history ? null : samples.find((f) => finite(f.elapsed_s));
+      const activeId = state.status?.active?.id;
+      const sessionFrame = history ? null : samples.find((f) => f.session_id === activeId && finite(f.elapsed_s));
       const offset = history ? 0 : (sessionFrame ? sessionFrame.monitor_s - sessionFrame.elapsed_s : 0);
       run.events.forEach((ev) => {
         const ex = ev.elapsed_s + offset;
@@ -451,24 +457,39 @@
       });
     }
 
-    // Draw power shaded area in combo mode
+    // Draw segmented power shaded area in combo mode (break on invalid/gap/stream switch)
     if (isCombo) {
       ctx.fillStyle = "#dc7c3d22";
-      ctx.strokeStyle = "#dc7c3d88";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      let started = false;
+      const baseY = pad.top + plotHeight;
+      let segStart = false;
+      let prevP = null;
+      const closeSegment = () => {
+        if (segStart && prevP) {
+          ctx.lineTo(xPos(prevP.x), baseY);
+          ctx.closePath();
+          ctx.fill();
+        }
+        segStart = false;
+        prevP = null;
+      };
       points.forEach((pt) => {
-        if (!pt.pValid || !finite(pt.x)) return;
-        const px = xPos(pt.x), py = pPos(pt.p);
-        if (!started) { ctx.moveTo(px, pad.top + plotHeight); ctx.lineTo(px, py); started = true; }
-        else ctx.lineTo(px, py);
+        if (!pt.pValid || !finite(pt.x)) {
+          closeSegment();
+          return;
+        }
+        const continuous = prevP && pt.continuous !== false && pt.stream === prevP.stream && pt.x > prevP.x;
+        if (!continuous) {
+          closeSegment();
+          ctx.beginPath();
+          ctx.moveTo(xPos(pt.x), baseY);
+          ctx.lineTo(xPos(pt.x), pPos(pt.p));
+          segStart = true;
+        } else {
+          ctx.lineTo(xPos(pt.x), pPos(pt.p));
+        }
+        prevP = pt;
       });
-      if (started) {
-        const lastP = [...points].reverse().find(pt => pt.pValid && finite(pt.x));
-        if (lastP) ctx.lineTo(xPos(lastP.x), pad.top + plotHeight);
-        ctx.closePath(); ctx.fill();
-      }
+      closeSegment();
     }
 
     // Main line
@@ -606,16 +627,28 @@
       if (!name || !solute) throw new Error("请填写实验名称和溶质。");
       const useFixedK = $("dissolution-k-mode").value === "fixed";
       const envK = Number($("environment-k").value || state.status?.settings?.environment_k_j_per_k || 0);
-      if (useFixedK && (!Number.isFinite(envK) || envK <= 0)) {
-        throw new Error("您选择了固定环境 K 值模式，请先在上方“测量校准与环境 K 值设定”中填写或完成一次标定。");
+      const volumeMl = Number($("dissolution-volume").value || 200);
+      const envVolMl = Number(state.status?.settings?.environment_volume_ml || $("environment-volume").value || 200);
+      let confirmCrossVolume = false;
+      if (useFixedK) {
+        if (!Number.isFinite(envK) || envK <= 0) {
+          throw new Error("您选择了固定环境 K 值模式，请先在上方“测量校准与环境 K 值设定”中填写或完成一次标定。");
+        }
+        if (Math.abs(volumeMl - envVolMl) > 0.5) {
+          if (!window.confirm(`当前溶剂容积 (${volumeMl} mL) 与已标定 K 的容积 (${envVolMl} mL) 不一致，确定要跨容积复用吗？`)) {
+            return;
+          }
+          confirmCrossVolume = true;
+        }
       }
       const session = await api("/api/sessions", {method: "POST", body: JSON.stringify({
         name, dissolution: {
           solute,
           mass_g: Number($("dissolution-mass").value),
           molar_mass_g_mol: Number($("dissolution-molar-mass").value),
-          solvent_volume_ml: Number($("dissolution-volume").value || 200),
-          fixed_k_j_per_k: useFixedK ? envK : null
+          solvent_volume_ml: volumeMl,
+          fixed_k_j_per_k: useFixedK ? envK : null,
+          confirm_cross_volume: confirmCrossVolume
         }
       })});
       state.status = await api("/api/status");
@@ -643,7 +676,8 @@
   $("dissolution-next-batch").addEventListener("click", () => {
     const m = Number($("next-batch-mass").value);
     if (!Number.isFinite(m) || m <= 0) { text("dissolution-message", "请输入有效的下一份样品质量（g）。"); return; }
-    advanceDissolution("next_batch", {mass_g: m});
+    const expectedBatch = (state.status?.dissolution?.batches || []).length || 1;
+    advanceDissolution("next_batch", {mass_g: m, expected_batch: expectedBatch});
   });
   $("dissolution-demo").addEventListener("click", () => advanceDissolution("demo_switch"));
   $("dissolution-save").addEventListener("click", () => {

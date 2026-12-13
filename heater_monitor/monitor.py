@@ -22,6 +22,7 @@ class Monitor:
         self.settings = self.store.settings()
         self.settings.setdefault('environment_k_j_per_k', None)
         self.settings.setdefault('environment_volume_ml', 200.0)
+        self.settings.setdefault('environment_k_source', None)
         self.temperature = TemperatureProcessor(self.settings, ticks_period)
         self.samples = deque(maxlen=900)
         self.latest = None
@@ -111,8 +112,15 @@ class Monitor:
                 raise ValueError('请在探头连接且实时数据正常时保存温度校准。')
             if calibration and not same_calibration and (self.latest or {}).get('temperature_valid') is not True:
                 raise ValueError('请等待探头输出有效温度后保存校准。')
+            env_k = values.get('environment_k_j_per_k')
+            if env_k is None:
+                k_source = None
+            elif env_k != self.settings.get('environment_k_j_per_k') or values.get('environment_volume_ml') != self.settings.get('environment_volume_ml'):
+                k_source = 'manual_setting'
+            else:
+                k_source = self.settings.get('environment_k_source')
             settings = dict(values, temperature_sensor_id=sensor_id if calibration else None,
-                            updated_at=utc_now())
+                            environment_k_source=k_source, updated_at=utc_now())
             processor = TemperatureProcessor(settings, self.ticks_period)
             self.store.save_settings(settings)
             self.settings, self.temperature = settings, processor
@@ -130,6 +138,16 @@ class Monitor:
             if sample is not None:
                 if self.mode == 'replay':
                     raise ValueError('请用实时串口或演示模式完成分步实验。')
+                if sample.get('fixed_k_j_per_k') is not None:
+                    saved_k = self.settings.get('environment_k_j_per_k')
+                    saved_src = self.settings.get('environment_k_source')
+                    saved_vol = self.settings.get('environment_volume_ml')
+                    req_vol = sample.get('solvent_volume_ml', 200.0)
+                    using_saved = saved_k is not None and abs(float(sample['fixed_k_j_per_k']) - float(saved_k)) <= 1e-3
+                    if using_saved and saved_src == 'demo' and self.mode == 'serial':
+                        raise ValueError('已保存的 K 值来自演示模式，不可直接用于实测，请现场标定或手动输入实测 K 值。')
+                    if using_saved and saved_vol is not None and abs(float(req_vol) - float(saved_vol)) > 0.5 and not sample.get('confirm_cross_volume'):
+                        raise ValueError(f'当前溶剂容积（{req_vol:g} mL）与已标定环境 K 的容积（{float(saved_vol):g} mL）不一致，请现场重新标定或明确确认跨容积复用。')
                 bits = self.device_config.get('temperature_resolution_bits', 12)
                 step = 2.0 ** (8 - bits) if bits in (9, 10, 11, 12) else 0.0625
                 run = DissolutionRun(sample, self.max_gap_s, self.ticks_period, step)
@@ -155,12 +173,14 @@ class Monitor:
             if self.active_id is None:
                 raise ValueError('没有正在记录的实验。')
             sid = self.active_id
-            # Auto-persist calibrated K into environment settings when a run completes
-            if self.dissolution and self.dissolution.result and self.dissolution.result.get('k_j_per_k'):
+            # Auto-persist calibrated K only for non-demo/non-replay runs when equilibrium calibration succeeds
+            if self.mode not in ('demo', 'replay') and self.dissolution and self.dissolution.result and self.dissolution.result.get('k_j_per_k'):
                 res = self.dissolution.result
                 if res.get('k_method') == 'equilibrium_total_heat':
                     self.settings['environment_k_j_per_k'] = round(res['k_j_per_k'], 3)
                     self.settings['environment_volume_ml'] = res.get('solvent_volume_ml', 200.0)
+                    self.settings['environment_k_source'] = self.mode
+                    self.settings['environment_k_updated_at'] = utc_now()
                     self.store.save_settings(self.settings)
             self.store.finish(sid)
             self.active_id = None
