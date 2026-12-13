@@ -3,3 +3,24 @@ __pycache__/
 .pytest_cache/
 data/
 *.pyc
+
+# Local configuration and experiment artifacts
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.csv
+*.zip
+*.bin
+exports/
+backups/
+raw-data/
+.vscode/
+.idea/
+.DS_Store
