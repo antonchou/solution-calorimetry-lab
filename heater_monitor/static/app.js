@@ -121,9 +121,13 @@
     const phase = run.phase;
     updateStepper(phase);
     const withheld = phase === "complete" && run.result?.dissolution_j == null;
-    text("dissolution-step", withheld
-      ? "步骤 5：本轮数据未通过质量检查，未给出总净溶解热和摩尔溶解焓。可保存记录并查看原因。"
-      : dissolutionSteps[phase] || "");
+    let instruction = dissolutionSteps[phase] || "";
+    if (phase === "calibrating" && run.error) {
+      instruction = "步骤 4：本段标定无效，请关闭加热电源。";
+    } else if (withheld) {
+      instruction = "步骤 5：本轮数据未通过质量检查，未给出总净溶解热和摩尔溶解焓。可保存记录并查看原因。";
+    }
+    text("dissolution-step", instruction);
     const curTemp = connected && status.latest?.temperature_valid
       ? (status.latest.temperature_calibrated_c ?? status.latest.temperature_raw_c) : null;
     renderDissolutionValues("dissolution-live-values", run, curTemp);

@@ -118,6 +118,14 @@ class Monitor:
             self.latest = None
             return {'settings': settings, 'temperature_calibration': calibration}
 
+    def _temperature_step(self, frame):
+        bits = self.device_config.get('temperature_resolution_bits', 12)
+        raw_step = 2.0 ** (8 - bits) if bits in (9, 10, 11, 12) else 0.0625
+        if (self.temperature.calibration and
+                frame.get('temperature_calibration_status') in ('calibrated', 'extrapolated')):
+            return raw_step * abs(self.temperature.calibration['gain'])
+        return raw_step
+
     def begin(self, name, notes, sample=None):
         with self.lock:
             if self.active_id:
@@ -128,9 +136,7 @@ class Monitor:
             if sample is not None:
                 if self.mode == 'replay':
                     raise ValueError('请用实时串口或演示模式完成分步实验。')
-                bits = self.device_config.get('temperature_resolution_bits', 12)
-                step = 2.0 ** (8 - bits) if bits in (9, 10, 11, 12) else 0.0625
-                run = DissolutionRun(sample, self.max_gap_s, self.ticks_period, step)
+                run = DissolutionRun(sample, self.max_gap_s, self.ticks_period, self._temperature_step(self.latest))
             self.active_id = self.store.begin(name, notes, {
                 'mode': self.mode, 'port': self.port, 'baud': self.baud,
                 'device_config': self.device_config,
@@ -248,6 +254,9 @@ class Monitor:
                 frame['session_id'] = self.active_id
                 snapshot = None
                 if self.dissolution:
+                    # Probe changes are allowed only before locking the baseline.
+                    if self.dissolution.phase == 'baseline' and frame['temperature_valid']:
+                        self.dissolution.temperature_step = self._temperature_step(frame)
                     self.dissolution.update(frame)
                     snapshot = self.dissolution.snapshot()
                     frame['dissolution_phase'] = snapshot['phase']

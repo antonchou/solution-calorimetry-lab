@@ -504,3 +504,160 @@ def test_compensation_coverage_counts_only_heating_frames(apparatus, temperature
     assert ('temperature_gap_during_compensation' not in result['quality_flags']) == valid
     assert (result['molar_kj_mol'] is not None) == valid
     assert live['batches'][0]['temp_total_frames'] == len(temperatures)
+
+
+def start_compensation(run):
+    for _ in range(8):
+        run.send(0, 25)
+    run.action('arm_heating')
+
+
+@pytest.mark.parametrize('delay_ms', [0, 500])
+def test_drop_at_or_after_cutoff_cannot_validate_dissolution(apparatus, delay_ms):
+    run = apparatus
+    start_compensation(run)
+    for _ in range(40):
+        run.send(4.8, 25)
+    run.send(0, 24.875, delay_ms=delay_ms)
+    for value in NORMAL_TAIL:
+        run.send(0, value)
+    run.calibrate()
+    live = run.live()
+    assert live['minimum_c'] == live['batches'][0]['minimum_c'] == 25
+    assert live['cutoff_temperature_c'] == 25
+    result = live['result']
+    assert 'dissolution_drop_unresolved' in result['quality_flags']
+    assert result['molar_kj_mol'] is None
+    assert result['batches'][0]['dissolution_j'] is None
+
+
+@pytest.mark.parametrize('delay_frames', [0, 1])
+def test_pre_cutoff_minimum_can_arrive_after_switch_off(apparatus, delay_frames):
+    run = apparatus
+    start_compensation(run)
+    for _ in range(10):
+        run.send(4.8, 25)
+    if delay_frames:
+        run.send(0, 25, delay_ms=1000)  # repeat the last conversion
+    run.send(0, 24.75, delay_ms=750 + 1000 * delay_frames)
+    live = run.live()
+    assert live['minimum_c'] == live['batches'][0]['minimum_c'] == 24.75
+    assert live['peak_c'] is None
+
+
+@pytest.mark.parametrize('where, abnormal', [
+    ('post', 24.5), ('post', 25.5), ('pre', 24.5), ('pre', 25.5), ('post', None),
+])
+def test_isolated_calibration_origin_requires_fresh_calibration(apparatus, where, abnormal):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    run.send(0, 25)
+    run.send(0, abnormal if where == 'pre' else 25)
+    for i in range(65):
+        value = 25 + i * 1.25 / 65
+        if i == 0 and where == 'post' and abnormal is not None:
+            value = abnormal
+        # Move the first on reading away from the midpoint to select the pre reading.
+        if where == 'pre' and i == 0:
+            run.send(4.8, 25, delay_ms=1000)
+        else:
+            run.send(4.8, value)
+    for value in [26.25] * 7 + [26.24] * 4:
+        run.send(0, value)
+    live = run.live()
+    if abnormal is None:
+        assert live['result']['k_j_per_k'] == pytest.approx(249.6)
+        return
+    assert live['phase'] == 'peak_ready'
+    assert '起温' in live['error']
+    assert live['cal_live_k_j_per_k'] is None
+    assert live['result'] is None
+    assert run.client.post(f'/api/sessions/{run.id}/dissolution',
+                           json={'action': 'confirm_cal_peak'}).status_code == 409
+    run.calibrate()
+    assert run.live()['result']['k_j_per_k'] == pytest.approx(250)
+
+
+def calibrated_run(run, gain=0.98):
+    assert run.client.post('/api/sessions/stop', json={}).status_code == 200
+    points = [dict(probe_c=x, reference_c=x * gain) for x in (20, 30)]
+    response = run.client.put('/api/measurement-settings', json=dict(
+        temperature_points=points, reference_name='reference', wire_resistance_ohms=0))
+    assert response.status_code == 200
+    return Experiment(run.monitor, run.client)
+
+
+@pytest.mark.parametrize('gain', [0.98, 1.02])
+def test_calibrated_temperature_thresholds_and_energy_per_step(apparatus, gain):
+    run = calibrated_run(apparatus, gain)
+    start_compensation(run)
+    run.send(4.8, 24.875)
+    for _ in range(39):
+        run.send(4.8, 25)
+    assert run.live()['next_batch_ready']
+    assert run.live()['temperature_step_c'] == pytest.approx(0.0625 * gain)
+    # A peak exactly two steps above both neighbours retains the strict spike rule.
+    for value in [25, 25.125] + [25] * 9:
+        run.send(0, value)
+    assert run.live()['phase'] == 'peak_ready'
+    run.action('arm_calibration')
+    for i in range(25):
+        run.send(4.8, 25 + i * 0.375 / 25)
+    for value in [25.375] * 7 + [25.3125] * 4:
+        run.send(0, value)
+    result = run.live()['result']
+    assert result['quality_flags'] == []
+    assert result['k_j_per_k'] == pytest.approx(120 / (0.375 * gain))
+    assert result['energy_per_temperature_step_j'] == pytest.approx(20)
+    assert result['dissolution_j'] == pytest.approx(152)
+
+
+def test_sensor_change_during_baseline_reverts_to_raw_step(apparatus):
+    run = calibrated_run(apparatus)
+    run.send(0, 25)
+    assert run.live()['temperature_step_c'] == pytest.approx(0.06125)
+    for _ in range(8):
+        run.send(0, 25, sensor='probe-b')
+    run.action('arm_heating')
+    assert run.live()['temperature_step_c'] == pytest.approx(0.0625)
+    assert run.live()['baseline_c'] == pytest.approx(25)
+
+
+def test_unknown_power_frame_at_cutoff_does_not_supply_a_drop(apparatus):
+    run = apparatus
+    start_compensation(run)
+    for _ in range(10):
+        run.send(4.8, 25)
+    run.send(0.15, 24.875)  # 0.03 A, midway between last on and first off
+    run.send(0, 25)
+    live = run.live()
+    assert live['phase'] == 'afterheat'
+    assert live['minimum_c'] == live['batches'][0]['minimum_c'] == 25
+
+
+def test_drop_before_power_on_is_still_valid(apparatus):
+    run = apparatus
+    start_compensation(run)
+    run.send(0, 24.75)
+    for _ in range(40):
+        run.send(4.8, 25)
+    run.send(0, 25)
+    for value in NORMAL_TAIL:
+        run.send(0, value)
+    run.calibrate()
+    assert run.live()['result']['dissolution_j'] == pytest.approx(145.125)
+
+
+def test_previous_batch_delayed_conversion_does_not_validate_next_batch(apparatus):
+    run = apparatus
+    start_compensation(run)
+    run.send(4.8, 24.75)
+    for _ in range(14):
+        run.send(4.8, 25)
+    run.send(4.8, 25, delay_ms=1000)
+    run.action('next_batch', mass_g=1.5, expected_batch=1)
+    run.send(4.8, 24.75, delay_ms=1500)
+    run.send(4.8, 25)
+    assert run.live()['current_batch']['minimum_c'] == 25
+    assert not run.live()['next_batch_ready']

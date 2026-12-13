@@ -18,7 +18,7 @@
 在 Linux、树莓派或 WSL 中使用 Python 3.13。演示无需连接设备。
 
 ```bash
-git clone --branch feat/v0.4.0-adapt https://github.com/bwbmmk/solution-calorimetry-lab.git
+git clone https://github.com/antonchou/solution-calorimetry-lab.git
 cd solution-calorimetry-lab
 python3 -m venv .venv
 source .venv/bin/activate

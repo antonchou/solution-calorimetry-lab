@@ -14,6 +14,8 @@ MIN_CAL_DURATION_S = 20.0
 MIN_CAL_POWER_POINTS = 6
 MIN_CAL_TEMP_POINTS = 6
 MAX_TEMP_AGE_S = 3.0
+# Allow for rounding when subtracting calibrated temperatures.
+TEMP_EPS_C = 1e-9
 
 
 def heating_power(frame):
@@ -99,7 +101,7 @@ def calibration_fit(points, resolution):
     return dict(k_j_per_k=heat_capacity, points=count, r2=r2, span_c=span,
                 duration_s=duration, min_span_c=minimum_rise,
                 ready=(heat_capacity is not None and count >= MIN_FIT_POINTS
-                       and span >= minimum_rise and duration >= MIN_FIT_S and r2 >= MIN_FIT_R2))
+                       and span + TEMP_EPS_C >= minimum_rise and duration >= MIN_FIT_S and r2 >= MIN_FIT_R2))
 
 
 class DissolutionRun:
@@ -140,6 +142,9 @@ class DissolutionRun:
         self.sensor_id = None
         self.has_sensor = False
         self.recent_temps = deque(maxlen=8)
+        self.recent_points = deque(maxlen=4)
+        self.pending_compensation = deque()
+        self.batch_start_time = None
         self.after_temps = deque(maxlen=12)
         self.cal_after_temps = deque(maxlen=12)
         self.cal_before_off = None
@@ -151,8 +156,8 @@ class DissolutionRun:
         self.cal_base_temp = None
         self.cal_base_time = None
         self.cal_base_age_s = None
-        self.cal_pre_sample = None
-        self.cal_post_sample = None
+        self.cal_base_locked = False
+        self.cal_base_spike = False
         self.cal_power_samples = 0
         self.cal_temp_samples = 0
         self.cal_peak_temp = None
@@ -196,6 +201,7 @@ class DissolutionRun:
             self.batches[0]['start_temp_c'] = self.baseline
             self.batches[0]['minimum_c'] = self.baseline
             self.compensation.push(elapsed, 0.0, self.maximum_gap)
+            self.batch_start_time = elapsed
             self._record_event(elapsed, 'baseline', f'基准锁定 {self.baseline:.3f}℃', self.baseline)
             self.phase = 'await_heating'
 
@@ -224,6 +230,7 @@ class DissolutionRun:
             # Reset pulse energy counter from `elapsed` onward so subsequent frames integrate seamlessly
             self.compensation = HeatingPulse()
             self.compensation.start = elapsed
+            self.batch_start_time = elapsed
             self.compensation.last = (elapsed, self.last_power if (self.last_power and self.last_power > 0) else 0.0)
             cur_temp = self.last_t[1] if self.last_t else self.baseline
             self.batches.append(dict(
@@ -262,8 +269,8 @@ class DissolutionRun:
             self.cal_base_temp = None
             self.cal_base_time = None
             self.cal_base_age_s = None
-            self.cal_pre_sample = self.last_t
-            self.cal_post_sample = None
+            self.cal_base_locked = False
+            self.cal_base_spike = False
             self.cal_power_samples = 0
             self.cal_temp_samples = 0
             self.cal_peak_temp = None
@@ -292,35 +299,46 @@ class DissolutionRun:
             return False
         cur = self.batches[-1]
         start_temp = cur.get('start_temp_c', self.baseline)
-        if cur['minimum_c'] is None or start_temp is None:
+        if not self._drop_resolved(start_temp, cur['minimum_c']):
             return False
-        if (start_temp - cur['minimum_c']) < max(0.05, 2 * self.temperature_step):
-            return False
-        return abs(self.last_t[1] - self.baseline) <= max(0.05, 1.5 * self.temperature_step)
+        return abs(self.last_t[1] - self.baseline) <= max(0.05, 1.5 * self.temperature_step) + TEMP_EPS_C
 
-    def _resolve_cal_base(self):
-        if self.cal_start_time is None:
-            return None, None, None
-        candidates = []
-        if self.cal_post_sample is not None:
-            age = abs(self.cal_post_sample[0] - self.cal_start_time)
-            if age <= MAX_TEMP_AGE_S:
-                candidates.append((age, 0, self.cal_post_sample[1], self.cal_post_sample[0]))
-        if self.cal_pre_sample is not None:
-            age = abs(self.cal_pre_sample[0] - self.cal_start_time)
-            if age <= MAX_TEMP_AGE_S:
-                candidates.append((age, 1, self.cal_pre_sample[1], self.cal_pre_sample[0]))
-        if not candidates:
-            return None, None, None
-        candidates.sort()
-        age, _, temp, ts = candidates[0]
-        return temp, ts, age
+    def _drop_resolved(self, start, minimum):
+        return (start is not None and minimum is not None and
+                start - minimum + TEMP_EPS_C >= max(0.05, 2 * self.temperature_step))
+
+    def _update_cal_base(self):
+        # Conversions arrive in time order. Two points on each side suffice
+        # to check either nearest candidate against both its neighbours.
+        points = self.recent_points
+        start = self.cal_start_time
+        self.cal_base_locked = len(points) >= 2 and points[-2][0] >= start
+        if not points:
+            return
+        idx = min(range(len(points)), key=lambda i: (abs(points[i][0] - start), points[i][0] < start))
+        ts, temp = points[idx]
+        age = abs(ts - start)
+        if age > MAX_TEMP_AGE_S:
+            return
+        if 0 < idx < len(points) - 1:
+            left, right = points[idx - 1][1], points[idx + 1][1]
+            tol = max(0.10, 2 * self.temperature_step) + TEMP_EPS_C
+            if temp < min(left, right) - tol or temp > max(left, right) + tol:
+                self.cal_base_spike = True
+                self.cal_base_locked = True
+                self.cal_base_temp = self.cal_base_time = self.cal_base_age_s = None
+                self.cal_on_event['temp_c'] = None
+                self.error = '标定起温出现孤立异常点，本段标定无效，请断电并待温度稳定后重新标定。'
+                self._record_event(ts, 'cal_rejected', self.error, temp)
+                return
+        self.cal_base_temp, self.cal_base_time, self.cal_base_age_s = temp, ts, age
+        self.cal_on_event['temp_c'] = temp
 
     def baseline_ready(self):
         if self.last_power != 0 or len(self.recent_temps) < 5:
             return False
         values = [t for _, t in self.recent_temps]
-        return max(values) - min(values) <= max(0.04, self.temperature_step * 1.05)
+        return max(values) - min(values) <= max(0.04, self.temperature_step * 1.05) + TEMP_EPS_C
 
     def plateau_ready(self):
         if self.last_power != 0 or self.peak is None or len(self.after_temps) < 5:
@@ -360,6 +378,7 @@ class DissolutionRun:
         if point[0] < 0 or (self.last_t and point[0] <= self.last_t[0]):
             return None
         self.last_t = point
+        self.recent_points.append(point)
         return point
 
     def _peak_is_spike(self, points, peak, before_off):
@@ -368,7 +387,7 @@ class DissolutionRun:
         if len(points) < 2 or points[-2][1] != peak:
             return False
         left = points[-3][1] if len(points) >= 3 else before_off
-        tol = max(0.10, 2.0 * self.temperature_step)
+        tol = max(0.10, 2.0 * self.temperature_step) + TEMP_EPS_C
         return left is not None and peak - left > tol and peak - points[-1][1] > tol
 
     def observe_afterheat(self, point):
@@ -418,10 +437,7 @@ class DissolutionRun:
                 self.fit = calibration_fit(self.fit_points, self.temperature_step)
 
     def finish_calibration(self, elapsed=None):
-        base_temp, base_ts, base_age = self._resolve_cal_base()
-        self.cal_base_temp = base_temp
-        self.cal_base_time = base_ts
-        self.cal_base_age_s = base_age
+        base_temp = self.cal_base_temp
         if base_temp is None:
             self.error = '标定通电边界附近缺少新鲜温度采样，请确认探头正常上报后重新标定。'
             self.phase = 'peak_ready'
@@ -434,7 +450,7 @@ class DissolutionRun:
                 or self.cal_power_samples < MIN_CAL_POWER_POINTS
                 or self.cal_temp_samples < MIN_CAL_TEMP_POINTS
                 or len(self.cal_after_temps) < 3
-                or total_cal_dt < min_rise):
+                or total_cal_dt + TEMP_EPS_C < min_rise):
             self.error = '本段标定加热时长、有效采样点数或平衡温升不足，可以用同一杯溶液重新标定。'
             self.phase = 'peak_ready'
             return
@@ -446,13 +462,13 @@ class DissolutionRun:
     def finish_with_k(self, k, method='equilibrium_total_heat', cal_total_j=None, cal_total_dt=None):
         delta = self.peak - self.baseline
         quality = []
-        if self.off_temp is None or abs(self.off_temp - self.baseline) > max(0.05, 1.5 * self.temperature_step):
+        if self.off_temp is None or abs(self.off_temp - self.baseline) > max(0.05, 1.5 * self.temperature_step) + TEMP_EPS_C:
             quality.append('cutoff_away_from_baseline')
-        if self.baseline - self.minimum < max(0.05, 2 * self.temperature_step):
+        if not self._drop_resolved(self.baseline, self.minimum):
             quality.append('dissolution_drop_unresolved')
         if delta <= 0:
             quality.append('afterheat_unresolved')
-        elif delta < 2 * self.temperature_step:
+        elif delta + TEMP_EPS_C < 2 * self.temperature_step:
             quality.append('afterheat_near_resolution')
         if self.isolated_peak_spike:
             quality.append('isolated_peak_spike')
@@ -482,7 +498,7 @@ class DissolutionRun:
             max_gap = b.get('max_temp_gap_s', 0.0)
             if not total_f or valid_f / total_f < 0.5 or max_gap > 6.0:
                 b_flags.append('temperature_gap_during_compensation')
-            if b['minimum_c'] is None or b_start is None or (b_start - b['minimum_c']) < max(0.05, 2 * self.temperature_step):
+            if not self._drop_resolved(b_start, b['minimum_c']):
                 b_flags.append('dissolution_drop_unresolved')
             if b_corr is not None and b_corr <= 0:
                 b_flags.append('nonpositive_corrected_heat')
@@ -551,6 +567,13 @@ class DissolutionRun:
         )
         self.phase = 'complete'
 
+    def _observe_minimum(self, point):
+        if point[0] < self.batch_start_time:
+            return
+        self.minimum = min(self.minimum, point[1])
+        batch = self.batches[-1]
+        batch['minimum_c'] = min(batch['minimum_c'], point[1])
+
     def update(self, frame):
         if self.phase in ('complete', 'failed'):
             return
@@ -562,6 +585,7 @@ class DissolutionRun:
             if power != 0 or not frame['temperature_valid'] or (
                     self.has_sensor and sensor != self.sensor_id) or not frame['interval_continuous']:
                 self.recent_temps.clear()
+                self.recent_points.clear()
                 self.last_t = None
             self.has_sensor, self.sensor_id = True, sensor
         elif ('STREAM_BREAK' in frame['host_flags'] or sensor != self.sensor_id):
@@ -578,9 +602,6 @@ class DissolutionRun:
                 self.recent_temps.append(point)
         elif self.phase in ('await_heating', 'heating'):
             cur_b = self.batches[-1]
-            if point is not None:
-                self.minimum = min(self.minimum, point[1])
-                cur_b['minimum_c'] = min(cur_b['minimum_c'], point[1]) if cur_b['minimum_c'] is not None else point[1]
             if power or (power is None and self.phase == 'heating'):
                 cur_b['temp_total_frames'] += 1
                 temp_ok = bool(frame.get('temperature_valid')) and (
@@ -602,6 +623,19 @@ class DissolutionRun:
             except ValueError as exc:
                 self.fail(str(exc))
                 return
+            # Temperature conversions can lead or lag a power frame. Only
+            # attribute a minimum once the matching power interval is known.
+            if point is not None:
+                self.pending_compensation.append(point)
+            end = self.compensation.end
+            confirmed = self.compensation.last[0] if self.phase == 'heating' else elapsed
+            if elapsed - confirmed > self.maximum_gap:
+                self.fail('补偿加热期间缺少连续的有效功率数据。')
+                return
+            while self.pending_compensation and self.pending_compensation[0][0] <= confirmed:
+                if end is not None and self.pending_compensation[0][0] >= end:
+                    break
+                self._observe_minimum(self.pending_compensation.popleft())
             self.batches[-1]['compensation_j'] = self.compensation.energy
             self.batches[-1]['duration_s'] = self.compensation.duration_s
             self.batches[-1]['edge_bound_j'] = self.compensation.edge_bound
@@ -613,11 +647,12 @@ class DissolutionRun:
                 self.phase = 'afterheat'
                 self.off_time = self.compensation.end
                 self.last_off_sample = elapsed
-                sample = point if point is not None and point[0] <= self.off_time else previous_temperature
-                if sample and 0 <= self.off_time - sample[0] <= 3:
+                sample = next((p for p in reversed(self.recent_points) if p[0] < self.off_time), None)
+                if sample and self.off_time - sample[0] <= MAX_TEMP_AGE_S:
                     self.off_temp = sample[1]
-                self._record_event(self.off_time, 'heat_off', f'断电测余温 ({self.off_temp:.3f}℃)' if self.off_temp else '断电测余温', self.off_temp)
-                self.observe_afterheat(point)
+                self._record_event(self.off_time, 'heat_off', '断电测余温', self.off_temp)
+                while self.pending_compensation:
+                    self.observe_afterheat(self.pending_compensation.popleft())
         elif self.phase == 'afterheat':
             if power:
                 self.fail('观察余温期间检测到重新通电，无法确定这一轮的自然峰值。')
@@ -626,7 +661,9 @@ class DissolutionRun:
                 self.fail('断电后温度数据缺失，无法确定余温峰值。')
                 return
             if point is not None and point[0] < self.off_time:
+                self._observe_minimum(point)
                 self.off_temp = point[1]
+                self.events[-1]['temp_c'] = self.off_temp
             if power == 0:
                 self.last_off_sample = elapsed
             elif elapsed - self.last_off_sample > self.maximum_gap:
@@ -641,8 +678,6 @@ class DissolutionRun:
                 self.calibration.push(elapsed, power, self.maximum_gap)
             except ValueError:
                 self.calibration_gap = True
-            if not was_cal_started and self.calibration.start is None and point is not None:
-                self.cal_pre_sample = point
             if not was_cal_started and self.calibration.start is not None:
                 self.phase = 'calibrating'
                 self.cal_start_time = self.calibration.start
@@ -651,21 +686,17 @@ class DissolutionRun:
             if self.phase == 'calibrating':
                 if self.last_t is None or elapsed - self.last_t[0] > MAX_TEMP_AGE_S:
                     self.calibration_gap = True
-                # The sensor timestamp can precede the power frame carrying it.
-                # Accepted samples are chronological, so keep the last pre-on
-                # and first post-on readings, even if they arrive several frames late.
-                if point is not None:
-                    if point[0] < self.cal_start_time:
-                        self.cal_pre_sample = point
-                    elif self.cal_post_sample is None:
-                        self.cal_post_sample = point
-                    if (point[0] >= self.cal_start_time and
-                            (self.calibration.end is None or point[0] < self.calibration.end)):
-                        self.cal_temp_samples += 1
-                if not was_cal_started or (point is not None and
-                                           point[0] <= self.cal_start_time + MAX_TEMP_AGE_S):
-                    self.cal_base_temp, self.cal_base_time, self.cal_base_age_s = self._resolve_cal_base()
-                    self.cal_on_event['temp_c'] = self.cal_base_temp
+                if not self.cal_base_locked:
+                    self._update_cal_base()
+                if self.cal_base_spike:
+                    if power == 0:
+                        self.error = '标定起温出现孤立异常点，本段标定无效，请待温度稳定后重新标定。'
+                        self._record_event(self.calibration.end or elapsed, 'cal_off', '无效标定已断电')
+                        self.phase = 'peak_ready'
+                    return
+                if (point is not None and point[0] >= self.cal_start_time and
+                        (self.calibration.end is None or point[0] < self.calibration.end)):
+                    self.cal_temp_samples += 1
                 if power and not self.calibration_gap:
                     self.cal_power_samples += 1
                     self.settle_calibration(elapsed, point)
@@ -701,7 +732,8 @@ class DissolutionRun:
     def live_k(self):
         if self.result and self.result.get('k_j_per_k'):
             return self.result['k_j_per_k']
-        if self.phase not in ('calibrating', 'calibrating_afterheat') or self.calibration_gap:
+        if (self.phase not in ('calibrating', 'calibrating_afterheat') or self.calibration_gap
+                or self.cal_base_spike or not self.cal_base_locked):
             return None
         estimate_temp = self.cal_peak_temp
         if self.phase == 'calibrating' and self.last_t:
