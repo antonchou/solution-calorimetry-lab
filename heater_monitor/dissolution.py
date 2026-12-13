@@ -16,6 +16,9 @@ MIN_CAL_TEMP_POINTS = 6
 MAX_TEMP_AGE_S = 3.0
 # Allow for rounding when subtracting calibrated temperatures.
 TEMP_EPS_C = 1e-9
+# Frame times sum millisecond intervals; roundoff must not move a sample
+# taken exactly at the switch back into the heating period.
+TIME_EPS_S = 1e-9
 
 
 def heating_power(frame):
@@ -147,8 +150,9 @@ class DissolutionRun:
         self.batch_start_time = None
         self.after_temps = deque(maxlen=12)
         self.cal_after_temps = deque(maxlen=12)
-        self.cal_before_off = None
+        self.last_cal_heating = None
         self.cal_on_event = None
+        self.cal_off_event = None
         self.last_off_sample = None
         self.compensation = HeatingPulse()
         self.calibration = HeatingPulse()
@@ -277,8 +281,9 @@ class DissolutionRun:
             self.cal_peak_time = None
             self.cal_off_time = None
             self.cal_after_temps.clear()
-            self.cal_before_off = None
+            self.last_cal_heating = None
             self.cal_on_event = None
+            self.cal_off_event = None
             self.pending_temps.clear()
             self.fit_points.clear()
             self.fit = None
@@ -406,9 +411,14 @@ class DissolutionRun:
                 and all(v < self.peak and stamp > self.peak_time for stamp, v in below)):
             self.accept_peak('observed_decline', t)
 
+    @property
+    def cal_before_off(self):
+        if self.cal_off_time is None or self.last_cal_heating is None:
+            return None
+        t, value = self.last_cal_heating
+        return value if self.cal_off_time - t <= MAX_TEMP_AGE_S + TIME_EPS_S else None
+
     def observe_cal_afterheat(self, point):
-        if point is None or (self.cal_off_time is not None and point[0] < self.cal_off_time):
-            return
         self.cal_after_temps.append(point)
         t, value = point
         if self.cal_peak_temp is None or value > self.cal_peak_temp:
@@ -424,11 +434,29 @@ class DissolutionRun:
                 and all(v < self.cal_peak_temp and stamp > self.cal_peak_time for stamp, v in below)):
             self.finish_calibration(t)
 
-    def settle_calibration(self, elapsed, point):
+    def _route_calibration_temperatures(self, point):
+        """Classify each independent conversion once using the power timeline."""
         if point is not None:
             self.pending_temps.append(point)
-        while self.pending_temps and self.pending_temps[0][0] <= elapsed:
-            t, value = self.pending_temps.popleft()
+        confirmed = self.calibration.last[0]
+        while self.pending_temps:
+            t, value = self.pending_temps[0]
+            if self.cal_off_time is None and t > confirmed + TIME_EPS_S:
+                # An uncertain power frame cannot confirm that heating continued.
+                break
+            sample = self.pending_temps.popleft()
+            if self.cal_off_time is not None and t >= self.cal_off_time - TIME_EPS_S:
+                self.observe_cal_afterheat(sample)
+                if self.phase != 'calibrating_afterheat':
+                    self.pending_temps.clear()
+                    break
+                continue
+            if t < self.calibration.start - TIME_EPS_S:
+                continue
+            self.cal_temp_samples += 1
+            self.last_cal_heating = sample
+            if self.cal_off_event is not None:
+                self.cal_off_event['temp_c'] = self.cal_before_off
             if t < self.calibration.start + STARTUP_S:
                 continue
             energy = self.calibration.energy_at(t)
@@ -594,7 +622,6 @@ class DissolutionRun:
         elif self.phase in ('afterheat', 'calibrating_afterheat') and not frame['interval_continuous']:
             self.fail('断电后采样中断，可能错过余温峰值。')
             return
-        previous_temperature = self.last_t
         point = self.sample_temperature(frame, elapsed)
         self.last_power = power
         if self.phase == 'baseline':
@@ -694,22 +721,22 @@ class DissolutionRun:
                         self._record_event(self.calibration.end or elapsed, 'cal_off', '无效标定已断电')
                         self.phase = 'peak_ready'
                     return
-                if (point is not None and point[0] >= self.cal_start_time and
-                        (self.calibration.end is None or point[0] < self.calibration.end)):
-                    self.cal_temp_samples += 1
-                if power and not self.calibration_gap:
+                if elapsed - self.calibration.last[0] > self.maximum_gap:
+                    self.calibration_gap = True
+                if self.calibration_gap:
+                    self.pending_temps.clear()
+                    if power == 0:
+                        self.finish_calibration(elapsed)
+                    return
+                if power:
                     self.cal_power_samples += 1
-                    self.settle_calibration(elapsed, point)
                 elif power == 0:
-                    # Heater turned off: now enter calibrating_afterheat to wait until residual heat finishes rising!
-                    self.cal_off_time = self.calibration.end or elapsed
-                    before = point if point and point[0] < self.cal_off_time else previous_temperature
-                    if before and 0 <= self.cal_off_time - before[0] <= MAX_TEMP_AGE_S:
-                        self.cal_before_off = before[1]
+                    self.cal_off_time = self.calibration.end
                     self.last_off_sample = elapsed
-                    self._record_event(self.cal_off_time, 'cal_off', '标定断电，等待余热释放完', point[1] if point else None)
+                    self._record_event(self.cal_off_time, 'cal_off', '标定断电，等待余热释放完', self.cal_before_off)
+                    self.cal_off_event = self.events[-1]
                     self.phase = 'calibrating_afterheat'
-                    self.observe_cal_afterheat(point)
+                self._route_calibration_temperatures(point)
             elif self.calibration_gap and power == 0:
                 self.finish_calibration(elapsed)
         elif self.phase == 'calibrating_afterheat':
@@ -719,15 +746,12 @@ class DissolutionRun:
             if self.last_t is None or elapsed - self.last_t[0] > MAX_TEMP_AGE_S:
                 self.fail('标定断电后温度数据缺失。')
                 return
-            if point is not None and point[0] < self.cal_off_time:
-                self.cal_before_off = point[1]
-                self.cal_temp_samples += 1
             if power == 0:
                 self.last_off_sample = elapsed
             elif self.last_off_sample is not None and elapsed - self.last_off_sample > self.maximum_gap:
                 self.fail('标定断电后无法连续确认加热已关闭，请核对电流采样。')
                 return
-            self.observe_cal_afterheat(point)
+            self._route_calibration_temperatures(point)
 
     def live_k(self):
         if self.result and self.result.get('k_j_per_k'):
@@ -736,8 +760,8 @@ class DissolutionRun:
                 or self.cal_base_spike or not self.cal_base_locked):
             return None
         estimate_temp = self.cal_peak_temp
-        if self.phase == 'calibrating' and self.last_t:
-            estimate_temp = self.last_t[1]
+        if self.phase == 'calibrating' and self.last_cal_heating:
+            estimate_temp = self.last_cal_heating[1]
         if self.cal_base_temp is not None and estimate_temp is not None and self.calibration.energy > 0:
             dt = estimate_temp - self.cal_base_temp
             if dt > 0:

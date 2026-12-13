@@ -58,15 +58,20 @@ class Experiment:
         assert response.status_code == 200, response.text
         self.id = response.json()['id']
 
-    def send(self, power, temperature, sensor='probe-a', *, delay_ms=0):
-        t = self.index * 1000
+    def send(self, power, temperature, sensor='probe-a', *, delay_ms=0, uncertain=False,
+             power_ms=None, temp_ms=None):
+        t = self.index * 1000 if power_ms is None else power_ms
+        sample = t - delay_ms if temp_ms is None else temp_ms
+        reported = max(t, sample)
         current = power / 5
         self.monitor.ingest(json.dumps(dict(
-            seq=self.index, sample_ticks_ms=t, ticks_ms=t, source_voltage_v=5 + current * 0.1,
+            seq=self.index, sample_ticks_ms=t, ticks_ms=reported, source_voltage_v=5 + current * 0.1,
             heater_voltage_v=5, shunt_voltage_v=current * 0.1, current_a=current,
-            current_squared_mean_a2=current ** 2, power_w=power, valid=True,
-            temperature_c=temperature, temperature_valid=temperature is not None, temperature_age_ms=delay_ms,
-            temperature_sample_ticks_ms=t - delay_ms, temperature_sensor_id=sensor)))
+            current_squared_mean_a2=current ** 2, power_w=power, valid=not uncertain,
+            quality_flags=['CURRENT_CHANGED_DURING_FRAME'] if uncertain else [],
+            temperature_c=temperature, temperature_valid=temperature is not None,
+            temperature_age_ms=reported - sample,
+            temperature_sample_ticks_ms=sample, temperature_sensor_id=sensor)))
         self.index += 1
 
     def action(self, action, **extra):
@@ -661,3 +666,125 @@ def test_previous_batch_delayed_conversion_does_not_validate_next_batch(apparatu
     run.send(4.8, 25)
     assert run.live()['current_batch']['minimum_c'] == 25
     assert not run.live()['next_batch_ready']
+
+
+@pytest.mark.parametrize('uncertain, spike_ms', [
+    (False, None), (False, 122953), (True, None), (True, 122150), (True, 122953),
+])
+def test_async_calibration_cutoff(apparatus, uncertain, spike_ms):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    # The first recording frame is at device tick 1000 ms. The power
+    # sample is taken before the frame is sent, so the conversion may lead it.
+    for t in range(57000, 135000, 350):
+        stamp = 122150 + ((t + 50 - 122150) // 803) * 803
+        value = 25 + max(0, min(1.25, (stamp - 57107) * 1.25 / 65043))
+        if stamp >= 128000:
+            value = 26.1875
+        if stamp == spike_ms:
+            value = 30
+        run.send(4.8 if t < 122100 else 0, value, power_ms=t + 1000, temp_ms=stamp + 1000,
+                 uncertain=uncertain and t == 122100)
+        if t == 122450 and uncertain:
+            assert not run.monitor.latest['temperature_new_sample']
+            assert run.live()['calibration_stop_s'] == pytest.approx(122.100)
+    live = run.live()
+    if spike_ms is not None:
+        assert live['phase'] == 'peak_ready'
+        assert '尖峰' in live['error']
+        assert live['result'] is None
+        assert live['cal_live_k_j_per_k'] is None
+    else:
+        assert live['phase'] == 'complete'
+        assert live['result']['quality_flags'] == []
+        if uncertain:
+            assert live['result']['k_j_per_k'] == pytest.approx(251.904)
+            assert live['result']['cal_total_j'] == pytest.approx(314.88)
+    times = [t for t, _ in run.monitor.dissolution.cal_after_temps]
+    assert times[0] == pytest.approx(122.150)
+    assert len(times) == len(set(times))
+
+
+@pytest.mark.parametrize('edge, next_temp', [(26.3125, 26.25), (30, 26.25), (26.25, 30), (26.25, 26.25)])
+def test_calibration_reading_exactly_at_uncertain_cutoff(apparatus, edge, next_temp):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    for i in range(65):
+        run.send(4.8, 25 + i * 1.25 / 64)
+    run.send(0, edge, uncertain=True)
+    run.send(0, next_temp)
+    state = run.monitor.dissolution
+    for value in [26.25] * 5 + [26.1875] * 5:
+        run.send(0, value)
+    live = run.live()
+    if 30 in (edge, next_temp):
+        assert live['phase'] == 'peak_ready'
+        assert '尖峰' in live['error']
+        assert live['result'] is None
+        run.calibrate()
+        assert run.live()['result']['k_j_per_k'] == pytest.approx(250)
+    else:
+        assert live['result']['cal_total_j'] == pytest.approx(314.4)
+        assert live['result']['k_j_per_k'] == pytest.approx(314.4 / (edge - 25))
+        assert state.cal_temp_samples == 65
+        assert state.cal_before_off == pytest.approx(26.25)
+        assert list(state.cal_after_temps)[:2] == [(122, edge), (123, next_temp)]
+
+
+def test_multiple_pending_conversions_are_split_once_at_calibration_cutoff(apparatus):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    for i in range(65):
+        run.send(4.8, 25 + i * 1.25 / 64)
+    state = run.monitor.dissolution
+    preview = state.live_k()
+    # Last on at 121 s, first off at 123 s. Only 121.6 s is still heating.
+    for tick, value in [(121600, 26.1875), (122000, 26.3125), (122500, 26.25)]:
+        run.send(0, value, uncertain=True, power_ms=tick + 1000)
+    assert state.cal_temp_samples == 65
+    assert state.live_k() == preview
+    run.send(0, 26.25, power_ms=124000)
+    assert state.cal_temp_samples == 66
+    assert state.cal_before_off == state.cal_off_event['temp_c'] == 26.1875
+    assert [p[0] for p in state.cal_after_temps] == pytest.approx([122, 122.5, 123])
+    assert state.cal_peak_temp == 26.3125
+    assert not state.pending_temps
+
+
+def test_late_pre_cutoff_conversion_becomes_left_neighbour(apparatus):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    for i in range(65):
+        run.send(4.8, 25 + i * 1.25 / 64)
+    run.send(0, 26.25, delay_ms=1000)  # duplicate, inferred off at 121.5 s
+    run.send(0, 26.1875, delay_ms=1750)  # 121.25 s, received after power-off
+    state = run.monitor.dissolution
+    assert state.cal_temp_samples == 66
+    assert state.cal_before_off == state.cal_off_event['temp_c'] == 26.1875
+    assert not state.cal_after_temps
+    run.send(0, 30)
+    run.send(0, 26.25)
+    assert state.phase == 'peak_ready'
+    assert state.result is None
+
+
+def test_calibration_power_gap_discards_pending_points_before_retry(apparatus):
+    run = apparatus
+    run.compensate(NORMAL_TAIL)
+    run.action('arm_calibration')
+    for i in range(30):
+        run.send(4.8, 25 + i / 50)
+    for _ in range(4):
+        run.send(0, 30, uncertain=True)
+    run.send(0, 25.3125)
+    state = run.monitor.dissolution
+    assert state.phase == 'peak_ready'
+    assert state.result is None
+    assert not state.pending_temps
+    run.calibrate()
+    assert state.result['k_j_per_k'] == pytest.approx(250)
+    assert state.cal_temp_samples == 65
