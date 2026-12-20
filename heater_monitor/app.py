@@ -3,13 +3,16 @@ import io
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+Mass = Annotated[float, Field(ge=0.001, le=10000, allow_inf_nan=False, strict=True)]
 
 
 class DissolutionSample(BaseModel):
@@ -17,6 +20,19 @@ class DissolutionSample(BaseModel):
     mass_g: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
     molar_mass_g_mol: float = Field(ge=0.001, le=10000, allow_inf_nan=False)
     solvent_volume_ml: float | None = Field(default=None, ge=1.0, le=50000, allow_inf_nan=False)
+    baseline_c: float | None = Field(default=None, ge=-10, le=100, allow_inf_nan=False, strict=True)
+    batch_masses_g: list[Mass] | None = Field(default=None, min_length=1, max_length=100)
+    cal_target_rise_c: float | None = Field(default=None, ge=0.35, le=10, allow_inf_nan=False, strict=True)
+
+    @model_validator(mode='after')
+    def check_plan(self):
+        if self.baseline_c is None and self.batch_masses_g is None and self.cal_target_rise_c is None:
+            return self  # Backwards compatibility with the original API.
+        if self.baseline_c is None or not self.batch_masses_g:
+            raise ValueError('请同时填写实际基准温度和加样计划。')
+        if self.batch_masses_g[0] != self.mass_g:
+            raise ValueError('第一份质量与加样计划不一致。')
+        return self
 
 
 class SessionRequest(BaseModel):
@@ -29,6 +45,7 @@ class DissolutionAction(BaseModel):
     action: Literal[
         'arm_heating',
         'next_batch',
+        'confirm_addition',
         'confirm_peak',
         'arm_calibration',
         'confirm_cal_peak',
@@ -127,6 +144,31 @@ def create_app(monitor):
             return monitor.dissolution_action(sid, body.action, body.model_dump(exclude={'action'}, exclude_none=True))
         except ValueError as exc:
             raise HTTPException(409, str(exc))
+
+    @app.get('/api/sessions/{sid}/batches.csv')
+    def export_batches(sid: int):
+        with monitor.lock:
+            run = monitor.store.dissolution(sid)
+        if not run or not run.get('batch_masses_g'):
+            raise HTTPException(404, '本记录没有连续加样计划。')
+        result = run.get('result') or {}
+        rows = result.get('batches') or run['batches']
+        fields = ['batch_index', 'mass_g', 'cum_mass_g', 'added_at_s', 'addition_delay_s',
+                  'addition_delay_j', 'minimum_c', 'return_time_s', 'duration_s',
+                  'compensation_j', 'cum_compensation_j', 'dissolution_j', 'cum_dissolution_j',
+                  'molar_kj_mol', 'cum_molar_kj_mol', 'baseline_c', 'initial_temperature_c',
+                  'cutoff_delay_s', 'cutoff_delay_j', 'k_j_per_k', 'common_correction_j', 'quality_flags']
+        output = io.StringIO(newline='')
+        output.write('\ufeff')
+        writer = csv.DictWriter(output, fieldnames=fields, extrasaction='ignore')
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(dict(row, baseline_c=run['baseline_c'], initial_temperature_c=run['initial_temperature_c'],
+                                 cutoff_delay_s=run['cutoff_delay_s'], cutoff_delay_j=run['cutoff_delay_j'],
+                                 k_j_per_k=result.get('k_j_per_k'), common_correction_j=result.get('afterheat_j'),
+                                 quality_flags='|'.join(row.get('quality_flags', []))))
+        return Response(output.getvalue(), media_type='text/csv; charset=utf-8',
+                        headers={'Content-Disposition': f'attachment; filename="heater-batches-{sid}.csv"'})
 
     @app.get('/api/sessions/{sid}/export.csv')
     def export(sid: int):

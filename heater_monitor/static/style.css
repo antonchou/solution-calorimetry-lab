@@ -144,3 +144,29 @@ footer>span{display:block;margin-top:9px;font-size:10px;letter-spacing:.06em}
 .dissolution-saved h3{font-size:16px;margin:0}
 @media(max-width:1150px){.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.workspace{grid-template-columns:minmax(0,1fr) 255px}.summary-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.dissolution-form{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:800px){.workspace{grid-template-columns:1fr}.stepper{grid-template-columns:repeat(2,1fr)}.measurement-form{grid-template-columns:1fr}}
+
+.batch-plan,#cal-progress{grid-column:1/-1;background:#f6f9fb;padding:15px;border:1px solid var(--line);border-radius:10px;min-width:0}
+.batch-bar,.dissolution-panel .section-header,.analysis-panel .section-header{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.batch-bar strong{margin-right:auto;font-size:14px;font-variant-numeric:tabular-nums}
+.batch-bar .button{height:34px;padding:0 12px}
+#batch-inputs,#cal-criteria{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:12px;margin:14px 0}
+#batch-inputs>div{display:flex;gap:7px;align-items:end;max-width:240px}
+#batch-inputs label{min-width:0;flex:1}
+#batch-inputs button{flex:none;margin-bottom:5px}
+#dissolution-demo{margin-left:auto}
+#batch-alert{margin-top:12px;padding:13px 16px;background:var(--orange-soft);border-left:4px solid var(--orange);border-radius:6px;color:#8c4117;font-size:17px;font-weight:650}
+#cal-progress,#live-batches,#saved-batches{margin-top:16px}
+#cal-criteria span{background:white;border:1px solid var(--line);font-size:13px;padding:10px;border-radius:6px;font-variant-numeric:tabular-nums}
+#cal-criteria .met{color:var(--green);background:#eaf6f1;border-color:#bfe2d3}
+.batch-table{white-space:nowrap;margin:10px 0}
+.batch-table :is(td,th):first-child{position:sticky;left:0;background:#f3f7fa;border-right:1px solid var(--line);text-align:center}
+.batch-table tbody tr:hover{background:#fffbf7}
+.dissolution-actions .button{white-space:normal;min-height:40px;height:auto;padding:10px 15px}
+@media(max-width:650px){
+  main,.topbar{padding:16px}.topbar,.intro,.top-status,.record-form,.chart-toolbar{flex-wrap:wrap}
+  .device-meta{text-align:left}.metrics,.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .metric{padding:12px}.metric strong{font-size:21px}.mode-switcher,.chart-tabs{flex-wrap:wrap}
+  .dissolution-form{grid-template-columns:1fr}.dissolution-panel,.analysis-panel,.chart-panel{padding:14px}
+  .batch-bar strong,.record-form label{flex-basis:100%}.dissolution-values{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dissolution-values dd{font-size:15px;overflow-wrap:anywhere}.batch-plan{padding:10px}
+}
