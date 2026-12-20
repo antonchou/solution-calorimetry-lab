@@ -27,9 +27,18 @@
     const received = Date.parse(state.status?.latest?.received_at || "");
     return !Number.isFinite(received) || Date.now() - received > 3000;
   };
+  let audioContext;
+  function enableAudio() {
+    try {
+      audioContext ??= new (window.AudioContext || window.webkitAudioContext)();
+      if (audioContext.state === "suspended") audioContext.resume().catch(() => {});
+    } catch (_) { /* Visual alerts also work without Web Audio. */ }
+  }
+  document.addEventListener("click", enableAudio, {once: true});
   function beep() {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const ctx = audioContext;
+      if (ctx?.state !== "running") return;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine"; osc.frequency.value = 660;
@@ -51,6 +60,10 @@
     } finally { clearTimeout(timeout); }
   }
   const dissolutionWarnings = {
+    addition_overshoot: "加样延迟，温度已超出允许范围。",
+    cutoff_delay_excessive: "末份回温后断电延迟过大。",
+    return_not_recorded: "未记录到回温时刻。",
+    initial_temperature_mismatch: "实测起温与手填基准不符。",
     cutoff_away_from_baseline: "断电时的温度偏离基准，请注意核对。",
     dissolution_drop_unresolved: "没有记录到清楚的溶解降温。",
     afterheat_unresolved: "未测到高于基准的余温，余热和修正值待测。",
@@ -71,8 +84,146 @@
     complete: "步骤 5：已按本轮 K 值扣除估算余热，请核对结果并保存记录。",
     failed: "本次实验数据中断或异常，可以结束并保存记录。"
   };
+  const continuous = run => Boolean(run.batch_masses_g?.length);
+  const plannedMasses = () => Array.from($("batch-inputs").querySelectorAll("input"), input => input.value);
+  function updateMassSummary() {
+    const masses = plannedMasses().map(Number);
+    const total = masses.every(m => m >= 0.001 && m <= 10000)
+      ? `累计 ${number(masses.reduce((a, b) => a + b, 0), 3)} g` : "请补全质量";
+    text("batch-summary", `加样计划 · ${masses.length} 份 · ${total}`);
+    $("batch-add").disabled = masses.length >= 100;
+  }
+  function editPlan(masses) {
+    $("batch-inputs").replaceChildren(...masses.map((mass, i) => {
+      const row = document.createElement("div");
+      const label = document.createElement("label");
+      label.textContent = `第 ${i + 1} 份（g）`;
+      const input = document.createElement("input");
+      Object.assign(input, {type: "number", min: "0.001", max: "10000", step: "any", required: true, value: mass});
+      if (!i) input.id = "dissolution-mass";
+      label.append(input);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `删除第 ${i + 1} 份`);
+      remove.disabled = masses.length === 1;
+      remove.addEventListener("click", () => editPlan(plannedMasses().filter((_, index) => index !== i)));
+      row.append(label, remove);
+      return row;
+    }));
+    updateMassSummary();
+  }
+  $("batch-inputs").addEventListener("input", updateMassSummary);
+  $("batch-add").addEventListener("click", () => {
+    editPlan([...plannedMasses(), ""]);
+    $("batch-inputs").lastElementChild.querySelector("input").focus();
+  });
+  $("batch-preset").addEventListener("click", () => editPlan([2.5, 1.5, 2.5, 3.5, 4.0]));
+  $("batch-single").addEventListener("click", () => editPlan([plannedMasses()[0]]));
+  editPlan([2.5]);
+
+  const batchColumns = [
+    ["批次", "batch_index", 0], ["溶质", "solute"], ["单批 / g", "mass_g", 3],
+    ["累计 / g", "cum_mass_g", 3], ["投料确认时刻 / s", "added_at_s"], ["回温累计 / s", "return_time_s"],
+    ["累计电功 / J", "cum_compensation_j"], ["单批时长 / s", "duration_s"], ["单批电功 / J", "compensation_j"],
+    ["最低温 / ℃", "minimum_c", 3], ["确认延迟 / s", "addition_delay_s"], ["延迟电功 / J", "addition_delay_j"],
+    ["余热扣除 / J", "afterheat_j"], ["单批净热 / J", "dissolution_j"], ["累计净热 / J", "cum_dissolution_j"],
+    ["单批摩尔溶解焓 / (kJ/mol)", "molar_kj_mol", 3], ["累计积分溶解焓 / (kJ/mol)", "cum_molar_kj_mol", 3]
+  ];
+  function renderBatches(prefix, run, id) {
+    const raw = run.batches || [];
+    const results = run.result?.batches || [];
+    const rows = raw.length > results.length ? raw : results;
+    $(`${prefix}-batches`).hidden = !rows.length;
+    if (!rows.length) return;
+    const link = $(`${prefix}-batch-export`);
+    link.hidden = !continuous(run);
+    link.href = `/api/sessions/${encodeURIComponent(id)}/batches.csv`;
+    const head = $(`${prefix}-columns`);
+    if (!head.childElementCount) head.replaceChildren(...batchColumns.map(([title]) => {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = title;
+      return th;
+    }));
+    $(`${prefix}-rows`).replaceChildren(...rows.map((_, i) => {
+      const batch = {...raw[i], ...results[i]};
+      const tr = document.createElement("tr");
+      for (const [, key, digits] of batchColumns) {
+        const td = document.createElement("td");
+        td.textContent = key === "solute" ? batch.solute ?? run.sample?.solute ?? "—" : number(batch[key], digits);
+        tr.append(td);
+      }
+      return tr;
+    }));
+  }
+  function renderCalibration(run, connected) {
+    const box = $("cal-progress");
+    box.hidden = !continuous(run) || !["await_calibration", "calibrating", "calibrating_afterheat"].includes(run.phase) || !connected;
+    if (box.hidden) return;
+    const criteria = [
+      ["通电", run.calibration_duration_s, 20, 1, "s"],
+      ["功率采样", run.cal_power_samples, 6, 0, "点"],
+      ["温度采样", run.cal_temp_samples, 6, 0, "点"],
+      ["温升", run.cal_rise_c, run.cal_target_rise_c, 3, "℃"]
+    ];
+    $("cal-criteria").replaceChildren(...criteria.map(([name, value, target, digits, unit]) => {
+      const item = document.createElement("span");
+      const ready = finite(value) && finite(target) && value >= target;
+      item.classList.toggle("met", ready);
+      item.textContent = `${ready ? "✓ " : ""}${name} ${number(value, digits)} / ${number(target, digits)} ${unit}`;
+      return item;
+    }));
+    text("cal-details", `标定起温 ${number(run.cal_base_temp_c, 3)} ℃ · 电功 ${number(run.calibration_j)} J · 最低温升 ${number(run.cal_min_rise_c, 3)} ℃ · 近期 K 相对极差 ${number(run.cal_k_spread_pct)}% · 拟合参考 ${number(run.fit?.k_j_per_k, 1)} J/K（待余热释放后结算）`);
+  }
+  function renderContinuous(run, connected, sessionId) {
+    const {phase, pending_addition: pending} = run;
+    const confirm = $("confirm-addition");
+    const alert = $("batch-alert");
+    confirm.hidden = alert.hidden = true;
+    renderCalibration(run, connected);
+    renderBatches("live", run, sessionId);
+    if (!continuous(run)) return dissolutionSteps[phase];
+    if (!connected) return "实时数据已暂停，操作提示已停用。请核对现场电源和液温。";
+    const count = run.batch_masses_g.length;
+    let step = dissolutionSteps[phase];
+    let reminder = "";
+    if (phase === "await_heating") {
+      step = run.power_on_ready ? "请开启加热电源，检测到通电后再投第 1 份。" : "保持断电，等待新的有效液温读数。";
+    } else if (phase === "heating") {
+      step = `第 ${run.current_batch?.batch_index ?? 1} / ${count} 份 · 保持搅拌，等待回温。`;
+      if (pending) {
+        const sample = `第 ${pending} / ${count} 份 · ${number(run.batch_masses_g[pending - 1], 3)} g`;
+        step = "保持通电。投入后立即确认，确认操作不会重置计时。";
+        confirm.hidden = false;
+        confirm.disabled = state.busy || !run.addition_ready || Boolean(run.error);
+        confirm.textContent = `已投入${sample}`;
+        if (run.addition_ready) reminder = `请投入${sample}`;
+      } else if (run.cutoff_ready && finite(run.relative_temp_c) && run.measured_power_w > 0) {
+        reminder = "末份已回到基准，请立即手动断电";
+        step = "断电后继续搅拌，等待测定余温峰值。";
+      }
+    } else if (phase === "calibrating") {
+      step = "保持稳定加热，等待四项标定条件全部满足。";
+      if (run.calibration_ready) {
+        reminder = "标定条件已满足，请手动断电";
+        step = "断电后等待标定余热释放。";
+      }
+    }
+    if (reminder && !run.error) {
+      alert.hidden = false;
+      if (alert.textContent !== reminder) alert.textContent = reminder;
+      const key = `${sessionId}:${phase}:${pending ?? "off"}`;
+      if (key !== state.lastNotifiedPhase) {
+        state.lastNotifiedPhase = key;
+        beep();
+      }
+    }
+    return run.error || run.notice || step;
+  }
   function updateStepper(phase) {
-    const order = ["baseline", "heating", "afterheat", "calibrating", "complete"];
+    document.querySelector("#dissolution-stepper li").textContent = phase === "baseline" ? "1. 稳基准" : "1. 填写基准";
     const mapPhase = {
       baseline: 0, await_heating: 1, heating: 1,
       afterheat: 2, peak_ready: 2,
@@ -93,13 +244,20 @@
       ["最低温度 T_min", run.minimum_c, 3, "℃"],
       ["断电最高余温 T_peak", run.peak_c, 3, "℃"],
       ["余温温升 ΔT_max", run.overshoot_c, 3, "℃"],
-      [result.compensation_j != null ? "总补偿电功" : "当前批补偿电功", result.compensation_j ?? run.compensation_j, 2, "J"],
+      [continuous(run) ? (result.compensation_j != null ? "回温累计电功" : "累计补偿电功") : result.compensation_j != null ? "总补偿电功" : "当前批补偿电功", result.compensation_j ?? run.compensation_j, 2, "J"],
       [result.k_j_per_k ? "本轮环境 K 值" : "实时 K 估计", kVal, 1, "J/K"],
       ["余热扣除 Q_w", result.afterheat_j, 2, "J"],
       ["当量时间 t_w", result.equivalent_time_tw_s, 1, "s"],
       ["净溶解热 Q_true", result.dissolution_j, 2, "J"],
       ["摩尔溶解焓 ΔH", result.molar_kj_mol, 3, "kJ/mol"]
     ];
+    if (continuous(run)) {
+      values.splice(1, 0, ["相对基准 ΔT", run.relative_temp_c, 3, "℃"], ["实测起温", run.initial_temperature_c, 3, "℃"],
+        ["累计补偿时长", run.compensation_duration_s, 2, "s"]);
+      if (run.cutoff_delay_s != null || run.result) values.push(
+        ["断电延迟", run.cutoff_delay_s, 2, "s"], ["延迟电功", run.cutoff_delay_j, 2, "J"],
+        ["实际总通电能", result.total_input_j ?? run.compensation_j, 2, "J"]);
+    }
     if (latestTemperature !== null) values.unshift(["当前溶液温度", latestTemperature, 3, "℃"]);
     $(id).replaceChildren(...values.map(([label, value, digits, unit]) => {
       const card = document.createElement("div");
@@ -117,22 +275,22 @@
     $("dissolution-form").hidden = Boolean(run);
     $("dissolution-start").disabled = Boolean(status.active) || state.busy || !connected || status.mode === "replay";
     $("dissolution-run").hidden = !run;
-    if (!run) return;
+    if (!run) { state.lastNotifiedPhase = ""; return; }
     const phase = run.phase;
     updateStepper(phase);
     const withheld = phase === "complete" && run.result?.dissolution_j == null;
-    let instruction = dissolutionSteps[phase] || "";
-    if (phase === "calibrating" && run.error) {
+    let instruction = renderContinuous(run, connected, status.active?.id) || "";
+    if (!continuous(run) && phase === "calibrating" && run.error) {
       instruction = "步骤 4：本段标定无效，请关闭加热电源。";
-    } else if (withheld) {
+    } else if (withheld && connected && !run.error && !run.notice) {
       instruction = "步骤 5：本轮数据未通过质量检查，未给出总净溶解热和摩尔溶解焓。可保存记录并查看原因。";
     }
     text("dissolution-step", instruction);
-    const curTemp = connected && status.latest?.temperature_valid
+    const curTemp = connected && (!continuous(run) || finite(run.relative_temp_c)) && status.latest?.temperature_valid
       ? (status.latest.temperature_calibrated_c ?? status.latest.temperature_raw_c) : null;
-    renderDissolutionValues("dissolution-live-values", run, curTemp);
-    $("next-batch-box").hidden = phase !== "heating";
-    if (phase === "heating") {
+    renderDissolutionValues("dissolution-live-values", connected ? run : {...run, relative_temp_c: null, cal_live_k_j_per_k: null}, curTemp);
+    $("next-batch-box").hidden = continuous(run) || phase !== "heating";
+    if (!continuous(run) && phase === "heating") {
       text("cur-batch-num", String((run.batches || []).length));
       $("dissolution-next-batch").disabled = !run.next_batch_ready || state.busy || !connected;
     }
@@ -141,7 +299,7 @@
     const calInfo = calTotalJ
       ? `标定累计电能 ${number(calTotalJ, 2)} J · 平衡总温升 ${number(calTotalDt, 3)} ℃`
       : (run.fit && ["calibrating", "calibrating_afterheat"].includes(phase) ? `动态拟合 ${run.fit.points} 点 · 升温 ${number(run.fit.span_c, 3)} ℃ · R² ${number(run.fit.r2, 3)}` : "");
-    text("dissolution-fit", calInfo);
+    text("dissolution-fit", continuous(run) && !calTotalJ ? "" : calInfo);
     text("dissolution-quality", run.error || dissolutionQuality(run));
     const next = $("dissolution-next");
     const actionMap = {
@@ -157,7 +315,7 @@
       next.dataset.action = action[0];
       next.textContent = action[1];
       next.disabled = !action[2] || !connected || state.busy;
-      if (action[2]) {
+      if (action[2] && connected && !run.error) {
         next.classList.add("pulse");
         if (state.lastNotifiedPhase !== `${phase}_ready`) {
           state.lastNotifiedPhase = `${phase}_ready`;
@@ -168,7 +326,7 @@
     const demoButton = $("dissolution-demo");
     demoButton.hidden = !demo || !["await_heating", "heating", "await_calibration", "calibrating"].includes(phase);
     demoButton.textContent = run.measured_power_w > 0 ? "模拟关掉加热电源" : "模拟开启加热电源";
-    demoButton.disabled = state.busy || !connected;
+    demoButton.disabled = state.busy || !connected || (continuous(run) && phase === "await_heating" && !run.power_on_ready && !(run.measured_power_w > 0));
     $("dissolution-save").disabled = state.busy;
   }
   function dissolutionQuality(run) {
@@ -268,30 +426,10 @@
       const run = detail.dissolution;
       const sample = run.sample;
       const volText = run.solvent_volume_ml ? `溶剂 ${run.solvent_volume_ml} mL` : "溶剂容积未记录";
-      const batchText = Array.isArray(run.batches) && run.batches.length ? `共 ${run.batches.length} 批加样` : `单次加样 ${number(sample.mass_g, 3)} g`;
+      const batchText = Array.isArray(run.batches) && run.batches.length ? `共 ${run.batches.length} 批记录` : `单次加样 ${number(sample.mass_g, 3)} g`;
       text("saved-dissolution-sample", `${sample.solute} · ${volText} · ${batchText} · 摩尔质量 ${number(sample.molar_mass_g_mol, 3)} g/mol`);
       renderDissolutionValues("saved-dissolution-values", run);
-      const batches = run.result?.batches || [];
-      $("batch-table-wrap").hidden = batches.length === 0;
-      if (batches.length) {
-        const tbody = $("batch-table-body");
-        tbody.replaceChildren();
-        batches.forEach(b => {
-          const tr = document.createElement("tr");
-          [
-            `第 ${b.batch_index} 批`,
-            b.solute,
-            number(b.mass_g, 3),
-            number(b.cum_mass_g, 3),
-            number(b.compensation_j, 2),
-            number(b.afterheat_j, 2),
-            number(b.dissolution_j, 2),
-            number(b.molar_kj_mol, 3),
-            number(b.cum_molar_kj_mol, 3)
-          ].forEach(val => { const td = document.createElement("td"); td.textContent = val; tr.append(td); });
-          tbody.append(tr);
-        });
-      }
+      renderBatches("saved", run, detail.session.id);
       text("saved-dissolution-quality", run.result ? dissolutionQuality(run) : run.error || "本次记录在计算完成前结束。");
     }
     if (!detail) return;
@@ -553,10 +691,14 @@
 
   // Mode Tabs
   $("tab-dissolution").addEventListener("click", () => {
+    $("tab-dissolution").setAttribute("aria-selected", "true");
+    $("tab-regular").setAttribute("aria-selected", "false");
     $("tab-dissolution").classList.add("selected"); $("tab-regular").classList.remove("selected");
     $("pane-dissolution").hidden = false; $("pane-regular").hidden = true;
   });
   $("tab-regular").addEventListener("click", () => {
+    $("tab-dissolution").setAttribute("aria-selected", "false");
+    $("tab-regular").setAttribute("aria-selected", "true");
     $("tab-regular").classList.add("selected"); $("tab-dissolution").classList.remove("selected");
     $("pane-regular").hidden = false; $("pane-dissolution").hidden = true;
   });
@@ -632,14 +774,17 @@
         name, dissolution: {
           solute,
           mass_g: Number($("dissolution-mass").value),
+          baseline_c: Number($("baseline-c").value),
+          batch_masses_g: plannedMasses().map(Number),
+          cal_target_rise_c: $("cal-target").value ? Number($("cal-target").value) : null,
           molar_mass_g_mol: Number($("dissolution-molar-mass").value),
           solvent_volume_ml: volumeMl
         }
       })});
+      $("baseline-c").value = "";
       state.status = await api("/api/status");
       state.scope = "live";
       state.metric = "temp_power";
-      state.lastNotifiedPhase = "";
       await refreshHistory(); await selectSession(session.id);
     } catch (error) { text("dissolution-message", error.message); }
     finally { state.busy = false; renderStatus(); renderChart(true); }
@@ -657,6 +802,12 @@
     } catch (error) { text("dissolution-message", error.message); }
     finally { state.busy = false; renderStatus(); }
   }
+  $("confirm-addition").addEventListener("click", () => {
+    const run = state.status?.dissolution;
+    if (run?.addition_ready && run.pending_addition && !stale() && state.status.connection === "connected") {
+      advanceDissolution("confirm_addition", {expected_batch: run.pending_addition});
+    }
+  });
   $("dissolution-next").addEventListener("click", () => advanceDissolution($("dissolution-next").dataset.action));
   $("dissolution-next-batch").addEventListener("click", () => {
     const m = Number($("next-batch-mass").value);
@@ -664,7 +815,10 @@
     const expectedBatch = (state.status?.dissolution?.batches || []).length || 1;
     advanceDissolution("next_batch", {mass_g: m, expected_batch: expectedBatch});
   });
-  $("dissolution-demo").addEventListener("click", () => advanceDissolution("demo_switch"));
+  $("dissolution-demo").addEventListener("click", event => {
+    if (event.detail > 1 || stale() || state.status?.connection !== "connected") return;
+    advanceDissolution("demo_switch");
+  });
   $("dissolution-save").addEventListener("click", () => {
     const phase = state.status?.dissolution?.phase;
     if (phase && !["complete", "failed"].includes(phase)) {
@@ -689,5 +843,8 @@
   $("chart-tabs").addEventListener("click", (event) => { const button = event.target.closest("[data-metric]"); if (button) { state.metric = button.dataset.metric; renderChart(true); } });
   $("refresh-history").addEventListener("click", () => refreshHistory().catch((error) => showError(error.message)));
   window.addEventListener("resize", () => renderChart(true));
+  window.setInterval(() => {
+    if (state.status?.connection === "connected" && stale() && !document.body.classList.contains("stale-values")) renderStatus();
+  }, 500);
   renderStatus(); renderChart(true); poll();
 })();

@@ -46,12 +46,13 @@ def test_linear_energy_fit_uses_fluctuating_power():
 
 
 class Experiment:
-    def __init__(self, monitor, client, solvent_volume_ml=None):
+    def __init__(self, monitor, client, solvent_volume_ml=None, **options):
         self.monitor = monitor
         self.client = client
         self.index = 0
         self.send(0, 25)
         dissolution = dict(solute='KCl', mass_g=2.5, molar_mass_g_mol=74.55)
+        dissolution.update(options)
         if solvent_volume_ml is not None:
             dissolution['solvent_volume_ml'] = solvent_volume_ml
         response = client.post('/api/sessions', json=dict(name='KCl', dissolution=dissolution))

@@ -55,7 +55,7 @@
       <div class="section-header">
         <div>
           <h2 id="dissolution-title">溶解热实验（支持单次或同杯连续多批加样）</h2>
-          <p class="panel-description">每次实验均由实验者填写溶液体系信息，现场实时测算该环境下的 K 值并自动扣除余热系统误差。</p>
+          <p class="panel-description">同杯连续补偿，末份回温后断电测余温，再用本杯溶液标定 K。</p>
         </div>
         <div class="mode-switcher" role="tablist" aria-label="实验模式">
           <button type="button" id="tab-dissolution" class="selected" role="tab" aria-selected="true">溶解热向导</button>
@@ -77,21 +77,43 @@
             </select>
           </label>
           <label>溶质名称<input id="dissolution-solute" maxlength="80" value="硝酸钾" required></label>
-          <label>第 1 份加入质量（g）<input id="dissolution-mass" type="number" min="0.001" max="10000" step="any" value="2.5" required></label>
+          <label>基准液温（℃，必填）<input id="baseline-c" type="number" min="-10" max="100" step="any" required autocomplete="off" placeholder="手填当前稳定液温"></label>
           <label>摩尔质量（g/mol）<input id="dissolution-molar-mass" type="number" min="0.001" max="10000" step="any" value="101.10" required></label>
           <label>溶剂容积（mL，选填）<input id="dissolution-volume" type="number" min="1" max="50000" step="any" placeholder="按实际装液量填写，如 200"></label>
+          <label>标定目标温升（℃，选填）<input id="cal-target" type="number" min="0.35" max="10" step="any" placeholder="留空采用最低门槛"></label>
+          <section class="batch-plan">
+            <div class="batch-bar">
+              <strong id="batch-summary" aria-live="polite"></strong>
+              <button id="batch-single" type="button" class="button secondary">仅保留首份</button>
+              <button id="batch-preset" type="button" class="button secondary">载入论文 5 份</button>
+              <button id="batch-add" type="button" class="button secondary">＋ 增加一份</button>
+            </div>
+            <div id="batch-inputs"></div>
+            <p class="panel-description">保持断电，搅拌至液温稳定，手填实际温度作为基准。无需预热，系统不会自动归零。通电后按提示逐份投入，每份投入后立即确认。</p>
+          </section>
           <button id="dissolution-start" class="button primary" type="submit">开始溶解热实验</button>
         </form>
 
         <div id="dissolution-run" hidden>
           <ol id="dissolution-stepper" class="stepper" aria-label="实验进度">
-            <li data-step="baseline">1. 稳基准</li>
+            <li data-step="baseline">1. 填写基准</li>
             <li data-step="heating">2. 加样补偿</li>
             <li data-step="afterheat">3. 测余温</li>
             <li data-step="calibrating">4. 标定 K</li>
             <li data-step="complete">5. 完成</li>
           </ol>
           <p id="dissolution-step" class="dissolution-instruction"></p>
+          <div id="batch-alert" role="alert" hidden></div>
+          <div class="dissolution-actions">
+            <button id="confirm-addition" class="button primary" type="button" hidden></button>
+            <button id="dissolution-next" class="button primary" type="button" hidden></button>
+            <button id="dissolution-demo" class="button secondary" type="button" hidden></button>
+          </div>
+          <section id="cal-progress" hidden>
+            <strong>标定进度</strong>
+            <div id="cal-criteria"></div>
+            <p id="cal-details" class="panel-description"></p>
+          </section>
           <dl id="dissolution-live-values" class="dissolution-values"></dl>
 
           <div id="next-batch-box" class="next-batch-box" hidden>
@@ -101,11 +123,14 @@
             <button id="dissolution-next-batch" class="button secondary" type="button">记录本批并投入下一份</button>
           </div>
 
+          <section id="live-batches" hidden>
+            <div class="batch-bar"><strong>分批记录</strong><a class="button secondary" id="live-batch-export">导出分批 CSV ↓</a></div>
+            <p class="panel-description">投料确认时刻按点击时的最新采集帧记录，从开始记录起算，回温累计时间从正式通电起算。横向滚动查看全部数据，缺失或待结算值以“—”表示。</p>
+            <div class="table-scroll"><table class="batch-table"><thead><tr id="live-columns"></tr></thead><tbody id="live-rows"></tbody></table></div>
+          </section>
           <p id="dissolution-fit" class="panel-description"></p>
           <p id="dissolution-quality" class="dissolution-warning"></p>
           <div class="dissolution-actions">
-            <button id="dissolution-next" class="button primary" type="button" hidden></button>
-            <button id="dissolution-demo" class="button secondary" type="button" hidden></button>
             <button id="dissolution-save" class="button secondary" type="button">结束并保存记录</button>
           </div>
         </div>
@@ -142,12 +167,11 @@
           <h3>溶解热与余热校正结果</h3>
           <p id="saved-dissolution-sample" class="panel-description"></p>
           <dl id="saved-dissolution-values" class="dissolution-values"></dl>
-          <div id="batch-table-wrap" class="table-scroll" hidden style="margin:14px 0;">
-            <table>
-              <thead><tr><th>批次</th><th>溶质</th><th>单批质量 (g)</th><th>累计质量 (g)</th><th>补偿电功 (J)</th><th>余热扣除 Qw (J)</th><th>净溶解热 (J)</th><th>单批摩尔溶解焓 (kJ/mol)</th><th>累计积分溶解焓 (kJ/mol)</th></tr></thead>
-              <tbody id="batch-table-body"></tbody>
-            </table>
-          </div>
+          <section id="saved-batches" hidden>
+            <div class="batch-bar"><strong>分批记录</strong><a class="button secondary" id="saved-batch-export">导出分批 CSV ↓</a></div>
+            <p class="panel-description">投料确认时刻按点击时的最新采集帧记录，从开始记录起算，回温累计时间从正式通电起算。横向滚动查看全部数据，缺失或待结算值以“—”表示。</p>
+            <div class="table-scroll"><table class="batch-table"><thead><tr id="saved-columns"></tr></thead><tbody id="saved-rows"></tbody></table></div>
+          </section>
           <p id="saved-dissolution-quality" class="dissolution-warning"></p>
         </div>
         <div class="summary-grid"><div><span>累计总电能</span><strong id="summary-energy">—</strong><small>J</small></div><div><span>记录跨度</span><strong id="summary-duration">—</strong><small>s</small></div><div><span>有效积分时间</span><strong id="summary-integrated">—</strong><small>s</small></div><div><span>缺测时间</span><strong id="summary-missing">—</strong><small>s</small></div><div><span>时间覆盖率</span><strong id="summary-coverage">—</strong><small>%</small></div><div><span>有效 / 总帧数</span><strong id="summary-count">—</strong></div></div>

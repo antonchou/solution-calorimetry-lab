@@ -8,7 +8,8 @@ from collections import deque
 from pathlib import Path
 
 from .core import Integrator, Store, parse_line, utc_now
-from .dissolution import DissolutionRun
+from .continuous import ContinuousRun
+from .dissolution import DissolutionRun, heating_power
 from .measurement import TemperatureProcessor, correct_electrical, fit_temperature
 
 
@@ -136,7 +137,12 @@ class Monitor:
             if sample is not None:
                 if self.mode == 'replay':
                     raise ValueError('请用实时串口或演示模式完成分步实验。')
-                run = DissolutionRun(sample, self.max_gap_s, self.ticks_period, self._temperature_step(self.latest))
+                planned = bool(sample.get('batch_masses_g'))
+                if planned and self.mode != 'demo' and (
+                        heating_power(self.latest) != 0 or not self.latest['temperature_valid']):
+                    raise ValueError('请先关闭加热电源并确认当前液温有效，再开始连续加样。')
+                run_class = ContinuousRun if planned else DissolutionRun
+                run = run_class(sample, self.max_gap_s, self.ticks_period, self._temperature_step(self.latest))
             self.active_id = self.store.begin(name, notes, {
                 'mode': self.mode, 'port': self.port, 'baud': self.baud,
                 'device_config': self.device_config,
@@ -177,6 +183,9 @@ class Monitor:
                 if self.mode != 'demo' or self.dissolution.phase not in (
                         'await_heating', 'heating', 'await_calibration', 'calibrating'):
                     raise ValueError('请先准备相应的加热阶段。')
+                if (isinstance(self.dissolution, ContinuousRun) and self.dissolution.phase == 'await_heating'
+                        and not self.dissolution.snapshot()['power_on_ready']):
+                    raise ValueError('请等待新的关电读数。')
                 self.demo_power = not self.demo_power
             else:
                 self.dissolution.action(action, self.monitor_time - self.session_origin, extra)
@@ -254,8 +263,7 @@ class Monitor:
                 frame['session_id'] = self.active_id
                 snapshot = None
                 if self.dissolution:
-                    # Probe changes are allowed only before locking the baseline.
-                    if self.dissolution.phase == 'baseline' and frame['temperature_valid']:
+                    if self.dissolution.phase in ('baseline', 'await_heating') and frame['temperature_valid']:
                         self.dissolution.temperature_step = self._temperature_step(frame)
                     self.dissolution.update(frame)
                     snapshot = self.dissolution.snapshot()
@@ -307,8 +315,15 @@ class Monitor:
                     if len(run.batches) != last_batch_count:
                         last_batch_count = len(run.batches)
                         batch_drop_t = self.monitor_time
+                    base = run.baseline if isinstance(run, ContinuousRun) else 25.0
                     if phase in ('baseline', 'await_heating'):
-                        temperature = 25.0
+                        temperature = base
+                    elif phase == 'heating' and self.demo_power and isinstance(run, ContinuousRun):
+                        batch = run.batches[-1]
+                        if batch['added_at_s'] is not None and not batch['completed']:
+                            seconds = self.monitor_time - self.session_origin - batch['added_at_s']
+                            temperature = base - min(0.5, seconds / 6) + max(0, seconds - 3) / 24
+                            temperature = min(math.ceil(base * 16) / 16, temperature)
                     elif phase == 'heating' and self.demo_power:
                         if batch_drop_t is not None:
                             dt_b = self.monitor_time - batch_drop_t
@@ -320,20 +335,20 @@ class Monitor:
                         if off_start is None:
                             off_start = self.monitor_time
                         seconds = self.monitor_time - off_start
-                        temperature = min(25.13, 25.0 + seconds * 0.020) - max(0, seconds - 8) * 0.015
+                        temperature = base + min(0.13, seconds * 0.020) - min(0.13, max(0, seconds - 8) * 0.015)
                     elif phase == 'await_calibration':
                         cal_base = temperature
                         cal_off_start = None
                     elif phase == 'calibrating' and self.demo_power:
                         seconds = self.monitor_time - self.session_origin - run.calibration.start
-                        temperature = (cal_base or 25.0) + max(0.0, seconds - 2.0) * 0.011
+                        temperature = cal_base + max(0.0, seconds - 2.0) * 0.020
                     elif phase == 'calibrating_afterheat':
                         if cal_off_start is None:
                             cal_off_start = self.monitor_time
                             cal_base = temperature
                         seconds = self.monitor_time - cal_off_start
                         # Residual heat continues to push temperature up for ~7s before settling
-                        temperature = min((cal_base or 25.4) + 0.08, (cal_base or 25.4) + seconds * 0.015) - max(0, seconds - 7) * 0.012
+                        temperature = cal_base + min(0.08, seconds * 0.015) - max(0, seconds - 7) * 0.012
             shunt = current * 0.1
             power = (source - shunt) * current
             if seq:

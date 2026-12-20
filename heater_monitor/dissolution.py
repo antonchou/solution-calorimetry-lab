@@ -43,6 +43,7 @@ class HeatingPulse:
         self.last = None
         self.skipped = False
         self.points = deque(maxlen=128)
+        self.first_power_time = None
 
     def push(self, elapsed, power, maximum_gap):
         if power is None:
@@ -56,6 +57,7 @@ class HeatingPulse:
                 raise ValueError('加热区间或开关时刻缺少连续的有效功率数据。')
             if not previous and power:
                 self.start = (start + elapsed) / 2
+                self.first_power_time = elapsed
             elif previous and not power:
                 self.end = (start + elapsed) / 2
             if bool(previous) != bool(power):
@@ -79,6 +81,11 @@ class HeatingPulse:
         return self.energy / dur if dur > 0 else 0.0
 
     def energy_at(self, t):
+        if (self.points and self.first_power_time == self.points[0][0]
+                and self.start <= t <= self.first_power_time):
+            return (t - self.start) * self.points[0][2]
+        if self.points and self.end is not None and self.points[-1][0] <= t <= self.end:
+            return self.energy - self.points[-1][2] * (self.end - t)
         for (a, ea, pa), (b, _, pb) in zip(self.points, list(self.points)[1:]):
             if a <= t <= b:
                 dt = t - a
@@ -487,6 +494,9 @@ class DissolutionRun:
             self._record_event(self.cal_peak_time or elapsed, 'cal_peak', f'标定余热结束 {self.cal_peak_temp:.3f}℃', self.cal_peak_temp)
         self.finish_with_k(k_total, method='equilibrium_total_heat', cal_total_j=total_cal_j, cal_total_dt=total_cal_dt)
 
+    def _common_correction(self, heat, quality):
+        return heat
+
     def finish_with_k(self, k, method='equilibrium_total_heat', cal_total_j=None, cal_total_dt=None):
         delta = self.peak - self.baseline
         quality = []
@@ -501,6 +511,7 @@ class DissolutionRun:
         if self.isolated_peak_spike:
             quality.append('isolated_peak_spike')
         heat = k * delta if delta > 0 and not self.isolated_peak_spike else None
+        heat = self._common_correction(heat, quality)
         # Equivalent heating time tw = Q_w / P_mean (paper Eq. 2.1.2)
         mean_p = self.calibration.mean_power_w or self.compensation.mean_power_w
         tw_s = (heat / mean_p) if (heat is not None and mean_p and mean_p > 0) else None
@@ -520,7 +531,9 @@ class DissolutionRun:
             b_afterheat = heat if idx == 0 else (0.0 if heat is not None else None)
             b_corr = (b_comp - b_afterheat) if b_afterheat is not None else None
             b_start = b.get('start_temp_c', self.baseline)
-            b_flags = [f for f in quality if f in ('cutoff_away_from_baseline', 'afterheat_unresolved', 'isolated_peak_spike')]
+            b_flags = [f for f in quality if f in ('cutoff_away_from_baseline', 'afterheat_unresolved',
+                        'isolated_peak_spike', 'initial_temperature_mismatch', 'cutoff_delay_excessive',
+                        'return_not_recorded', 'addition_overshoot')]
             total_f = b.get('temp_total_frames', 0)
             valid_f = b.get('temp_valid_frames', 0)
             max_gap = b.get('max_temp_gap_s', 0.0)
@@ -548,6 +561,8 @@ class DissolutionRun:
                 'molar_mass_g_mol': b['molar_mass_g_mol'],
                 'moles': b_moles,
                 'cum_moles': cum_moles,
+                'cum_compensation_j': cum_raw_j,
+                'cum_dissolution_j': cum_corr_j if all_valid_so_far else None,
                 'compensation_j': b_comp,
                 'afterheat_j': b_afterheat,
                 'dissolution_j': b_corr if b_valid else None,
@@ -601,6 +616,14 @@ class DissolutionRun:
         self.minimum = min(self.minimum, point[1])
         batch = self.batches[-1]
         batch['minimum_c'] = min(batch['minimum_c'], point[1])
+
+    def _update_compensation_totals(self):
+        batch = self.batches[-1]
+        batch['compensation_j'] = self.compensation.energy
+        batch['duration_s'] = self.compensation.duration_s
+        batch['edge_bound_j'] = self.compensation.edge_bound
+        if self.compensation.end is not None:
+            batch['completed'] = True
 
     def update(self, frame):
         if self.phase in ('complete', 'failed'):
@@ -663,14 +686,13 @@ class DissolutionRun:
                 if end is not None and self.pending_compensation[0][0] >= end:
                     break
                 self._observe_minimum(self.pending_compensation.popleft())
-            self.batches[-1]['compensation_j'] = self.compensation.energy
-            self.batches[-1]['duration_s'] = self.compensation.duration_s
-            self.batches[-1]['edge_bound_j'] = self.compensation.edge_bound
+                if self.phase == 'failed':
+                    return
+            self._update_compensation_totals()
             if not was_started and self.compensation.start is not None:
                 self.phase = 'heating'
                 self._record_event(self.compensation.start, 'heat_on', '补偿加热开启', point[1] if point else None)
             if self.compensation.end is not None:
-                self.batches[-1]['completed'] = True
                 self.phase = 'afterheat'
                 self.off_time = self.compensation.end
                 self.last_off_sample = elapsed
@@ -690,7 +712,7 @@ class DissolutionRun:
             if point is not None and point[0] < self.off_time:
                 self._observe_minimum(point)
                 self.off_temp = point[1]
-                self.events[-1]['temp_c'] = self.off_temp
+                next(e for e in reversed(self.events) if e['kind'] == 'heat_off')['temp_c'] = self.off_temp
             if power == 0:
                 self.last_off_sample = elapsed
             elif elapsed - self.last_off_sample > self.maximum_gap:
